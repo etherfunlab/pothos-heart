@@ -283,6 +283,7 @@ mod tests {
                 base_url: server.uri(),
                 api_key: "k".into(),
                 model: "m".into(),
+                extra_body: Default::default(),
             }),
             label_language: "en".into(),
             max_per_tick,

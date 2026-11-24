@@ -48,6 +48,7 @@ pub(crate) fn test_state_with_llm(pool: PgPool) -> AppState {
         base_url: "http://llm.invalid".into(),
         api_key: "k".into(),
         model: "m".into(),
+        extra_body: Default::default(),
     });
     s.config = Arc::new(c);
     s

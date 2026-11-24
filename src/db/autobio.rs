@@ -301,6 +301,116 @@ pub async fn current_entries(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<E
         .collect())
 }
 
+/// The labels the owner sees on a fact source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactDetail {
+    pub last_said_at: DateTime<Utc>,
+    pub occurrences: i32,
+    pub domain: String,
+    pub roleplay: bool,
+}
+
+/// One cited source as the owner sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceDetail {
+    pub source: SourceRef,
+    pub content: String,
+    /// When the engine first said it.
+    pub said_at: DateTime<Utc>,
+    /// Facts only.
+    pub fact: Option<FactDetail>,
+}
+
+/// Sources behind each of a user's current entries, keyed by entry id,
+/// newest `said_at` first (ties by `SourceRef::tag`). Rows gone from the
+/// mirrors are gone from here.
+pub async fn current_sources(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> sqlx::Result<HashMap<i64, Vec<SourceDetail>>> {
+    let observed: Vec<(i64, i64, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT s.entry_id, s.observed_id, o.phrase, o.first_seen_at \
+         FROM pothos.autobio_observed_sources s \
+         JOIN pothos.autobio_entries e ON e.id = s.entry_id \
+         JOIN pothos.observed_phrases o ON o.id = s.observed_id \
+         WHERE e.user_id = $1 AND e.retired_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let memories: Vec<(i64, Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT s.entry_id, s.memory_id, m.content, m.engine_created_at \
+         FROM pothos.autobio_memory_sources s \
+         JOIN pothos.autobio_entries e ON e.id = s.entry_id \
+         JOIN pothos.memory_mirror m ON m.id = s.memory_id \
+         WHERE e.user_id = $1 AND e.retired_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    #[derive(sqlx::FromRow)]
+    struct FactRow {
+        entry_id: i64,
+        fact_id: Uuid,
+        content: String,
+        first_seen_at: DateTime<Utc>,
+        last_seen_at: DateTime<Utc>,
+        occurrences: i32,
+        domain: String,
+        roleplay: bool,
+    }
+    let facts: Vec<FactRow> = sqlx::query_as(
+        "SELECT s.entry_id, s.fact_id, f.content, f.first_seen_at, f.last_seen_at, \
+                f.occurrences, f.domain, f.evidence_type = 'roleplay_expression' AS roleplay \
+         FROM pothos.autobio_fact_sources s \
+         JOIN pothos.autobio_entries e ON e.id = s.entry_id \
+         JOIN pothos.fact_mirror f ON f.id = s.fact_id \
+         WHERE e.user_id = $1 AND e.retired_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out: HashMap<i64, Vec<SourceDetail>> = HashMap::new();
+    for (entry, id, content, said_at) in observed {
+        out.entry(entry).or_default().push(SourceDetail {
+            source: SourceRef::Observed(id),
+            content,
+            said_at,
+            fact: None,
+        });
+    }
+    for (entry, id, content, said_at) in memories {
+        out.entry(entry).or_default().push(SourceDetail {
+            source: SourceRef::Memory(id),
+            content,
+            said_at,
+            fact: None,
+        });
+    }
+    for f in facts {
+        out.entry(f.entry_id).or_default().push(SourceDetail {
+            source: SourceRef::Fact(f.fact_id),
+            content: f.content,
+            said_at: f.first_seen_at,
+            fact: Some(FactDetail {
+                last_said_at: f.last_seen_at,
+                occurrences: f.occurrences,
+                domain: f.domain,
+                roleplay: f.roleplay,
+            }),
+        });
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| {
+            b.said_at
+                .cmp(&a.said_at)
+                .then_with(|| a.source.tag().cmp(&b.source.tag()))
+        });
+    }
+    Ok(out)
+}
+
 /// Statements the owner deleted, oldest first.
 pub async fn vetoed_statements(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
@@ -386,9 +496,8 @@ pub async fn in_pool_now(pool: &PgPool, user_id: Uuid) -> sqlx::Result<bool> {
 /// tombstone can remove them while the model is answering; an op citing a
 /// vanished source is skipped, never a failed transaction.
 async fn sources_exist(conn: &mut PgConnection, sources: &[SourceRef]) -> sqlx::Result<bool> {
-    let ids = |f: fn(&SourceRef) -> Option<Uuid>| -> Vec<Uuid> {
-        sources.iter().filter_map(f).collect()
-    };
+    let ids =
+        |f: fn(&SourceRef) -> Option<Uuid>| -> Vec<Uuid> { sources.iter().filter_map(f).collect() };
     for (table, column, wanted) in [
         (
             "fact_mirror",
@@ -772,6 +881,28 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    /// Links a source to an entry, for fixtures.
+    pub(crate) async fn cite(pool: &PgPool, entry: i64, source: SourceRef) {
+        let q = match source {
+            SourceRef::Observed(id) => {
+                sqlx::query("INSERT INTO pothos.autobio_observed_sources VALUES ($1, $2)")
+                    .bind(entry)
+                    .bind(id)
+            }
+            SourceRef::Memory(id) => {
+                sqlx::query("INSERT INTO pothos.autobio_memory_sources VALUES ($1, $2)")
+                    .bind(entry)
+                    .bind(id)
+            }
+            SourceRef::Fact(id) => {
+                sqlx::query("INSERT INTO pothos.autobio_fact_sources VALUES ($1, $2)")
+                    .bind(entry)
+                    .bind(id)
+            }
+        };
+        q.execute(pool).await.unwrap();
+    }
+
     #[test]
     fn source_refs_round_trip_and_reject_junk() {
         let m = Uuid::new_v4();
@@ -784,7 +915,16 @@ pub(crate) mod tests {
         }
         assert_eq!(SourceRef::Observed(12).tag(), "o:12");
         assert_eq!(SourceRef::Fact(m).tag(), format!("f:{m}"));
-        for junk in ["", "o:", "o:x", "m:not-a-uuid", "f:12", "x:1", "12", "o:1:2"] {
+        for junk in [
+            "",
+            "o:",
+            "o:x",
+            "m:not-a-uuid",
+            "f:12",
+            "x:1",
+            "12",
+            "o:1:2",
+        ] {
             assert_eq!(SourceRef::parse(junk), None, "{junk}");
         }
     }
@@ -816,7 +956,10 @@ pub(crate) mod tests {
             meta["last_seen_at"],
             at(3).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         );
-        assert_eq!(meta["seen_again"], false, "no watermark: nothing is a repeat");
+        assert_eq!(
+            meta["seen_again"], false,
+            "no watermark: nothing is a repeat"
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -824,7 +967,10 @@ pub(crate) mod tests {
         let a = Uuid::new_v4();
         let f = fact(&pool, a, "plays weekend jazz", at(0), at(0)).await;
         let watermark = db_now(&pool).await.unwrap();
-        assert!(material(&pool, a, Some(watermark)).await.unwrap().is_empty());
+        assert!(material(&pool, a, Some(watermark))
+            .await
+            .unwrap()
+            .is_empty());
 
         fact_seen_again(&pool, f, a, at(5)).await;
         let later = material(&pool, a, Some(watermark)).await.unwrap();

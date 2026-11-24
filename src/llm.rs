@@ -55,6 +55,7 @@ pub struct LlmClient {
     url: String,
     key: HeaderValue,
     model: String,
+    extra_body: serde_json::Map<String, serde_json::Value>,
     retry_delay: Duration,
 }
 
@@ -90,6 +91,7 @@ impl LlmClient {
             url: format!("{}/chat/completions", cfg.base_url),
             key,
             model: cfg.model.clone(),
+            extra_body: cfg.extra_body.clone(),
             retry_delay,
         }
     }
@@ -115,18 +117,22 @@ impl LlmClient {
     }
 
     async fn send(&self, system: &str, user: &str) -> Result<Completion, LlmError> {
+        // Extra fields first, ours last: ours win a clash.
+        let mut body = self.extra_body.clone();
+        body.insert("model".into(), self.model.clone().into());
+        body.insert("temperature".into(), 0.into());
+        body.insert(
+            "messages".into(),
+            serde_json::json!([
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ]),
+        );
         let res = self
             .http
             .post(&self.url)
             .header(AUTHORIZATION, self.key.clone())
-            .json(&serde_json::json!({
-                "model": self.model,
-                "temperature": 0,
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user}
-                ]
-            }))
+            .json(&body)
             .send()
             .await?;
         if !res.status().is_success() {
@@ -183,7 +189,7 @@ struct Usage {
 mod tests {
     use std::time::Duration;
 
-    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::matchers::{body_json, body_partial_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -193,6 +199,7 @@ mod tests {
             base_url: format!("{}/v1", server.uri()),
             api_key: "k".into(),
             model: "m".into(),
+            extra_body: Default::default(),
         }
     }
 
@@ -253,6 +260,56 @@ mod tests {
             .unwrap();
         assert_eq!(c.content, "hi");
         assert_eq!(c.total_tokens, Some(42));
+    }
+
+    #[tokio::test]
+    async fn extra_body_rides_along_but_never_replaces_our_fields() {
+        let server = MockServer::start().await;
+        let mut c = cfg(&server);
+        c.extra_body = serde_json::json!({
+            "venice_parameters": {"include_venice_system_prompt": false},
+            "model": "x", "temperature": 1, "messages": []
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        Mock::given(method("POST"))
+            .and(body_json(serde_json::json!({
+                "model": "m",
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": "U"}
+                ],
+                "venice_parameters": {"include_venice_system_prompt": false}
+            })))
+            .respond_with(reply("hi"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        LlmClient::for_test(&c).complete("S", "U").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_extra_body_the_request_has_only_our_three_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_json(serde_json::json!({
+                "model": "m",
+                "temperature": 0,
+                "messages": [
+                    {"role": "system", "content": "S"},
+                    {"role": "user", "content": "U"}
+                ]
+            })))
+            .respond_with(reply("hi"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        LlmClient::for_test(&cfg(&server))
+            .complete("S", "U")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -369,6 +426,7 @@ mod tests {
             base_url: "http://llm.invalid".into(),
             api_key: "k".into(),
             model: "m".into(),
+            extra_body: Default::default(),
         });
         assert!(c.key.is_sensitive());
         assert_eq!(c.model(), "m");

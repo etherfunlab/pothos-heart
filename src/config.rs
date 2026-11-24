@@ -25,7 +25,10 @@ impl std::fmt::Debug for EngineConfig {
         f.debug_struct("EngineConfig")
             .field("base_url", &self.base_url)
             .field("export_secret", &"<redacted>")
-            .field("facts_secret", &self.facts_secret.as_ref().map(|_| "<redacted>"))
+            .field(
+                "facts_secret",
+                &self.facts_secret.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -36,6 +39,9 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// `LLM_EXTRA_BODY`: provider-specific fields merged into every request;
+    /// empty when unset.
+    pub extra_body: serde_json::Map<String, serde_json::Value>,
 }
 
 impl LlmConfig {
@@ -55,6 +61,11 @@ impl std::fmt::Debug for LlmConfig {
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
             .field("model", &self.model)
+            // Keys only: a provider may take a credential in the body.
+            .field(
+                "extra_body_keys",
+                &self.extra_body.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -216,16 +227,28 @@ impl Config {
             Duration::from_secs(secs)
         };
 
+        let extra_body = match nonblank("LLM_EXTRA_BODY") {
+            None => None,
+            Some(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+                Ok(serde_json::Value::Object(map)) => Some(map),
+                Ok(_) => return Err("LLM_EXTRA_BODY must be a JSON object".into()),
+                Err(e) => return Err(format!("LLM_EXTRA_BODY must be a JSON object: {e}")),
+            },
+        };
         let llm = match (
             nonblank("LLM_BASE_URL"),
             nonblank("LLM_API_KEY"),
             nonblank("LLM_MODEL"),
         ) {
+            (None, None, None) if extra_body.is_some() => {
+                return Err("LLM_EXTRA_BODY needs LLM_BASE_URL, LLM_API_KEY and LLM_MODEL".into())
+            }
             (None, None, None) => None,
             (Some(base_url), Some(api_key), Some(model)) => Some(LlmConfig {
                 base_url: base_url.trim_end_matches('/').to_string(),
                 api_key,
                 model,
+                extra_body: extra_body.unwrap_or_default(),
             }),
             _ => {
                 return Err(
@@ -494,10 +517,7 @@ mod tests {
             ("ENGINE_FACTS_SECRET", "f-secret"),
         ]))
         .unwrap();
-        assert_eq!(
-            c.engine.unwrap().facts_secret.as_deref(),
-            Some("f-secret")
-        );
+        assert_eq!(c.engine.unwrap().facts_secret.as_deref(), Some("f-secret"));
 
         // Blank counts as unset.
         let c = Config::parse(env(&[
@@ -585,6 +605,7 @@ mod tests {
             base_url: "http://llm".into(),
             api_key: "sk-very-secret".into(),
             model: "m".into(),
+            extra_body: Default::default(),
         };
         let shown = format!("{c:?}");
         assert!(!shown.contains("sk-very-secret"), "{shown}");
@@ -627,6 +648,77 @@ mod tests {
     }
 
     #[test]
+    fn llm_extra_body_is_a_json_object_beside_the_llm_vars() {
+        let llm = [
+            ("DATABASE_URL", "postgres://x"),
+            ("POTHOS_CALLER_SECRET", SECRET),
+            ("LLM_BASE_URL", "http://llm/v1"),
+            ("LLM_API_KEY", "k"),
+            ("LLM_MODEL", "m"),
+        ];
+        assert!(Config::parse(env(&llm))
+            .unwrap()
+            .llm
+            .unwrap()
+            .extra_body
+            .is_empty());
+
+        let mut ok = llm.to_vec();
+        ok.push((
+            "LLM_EXTRA_BODY",
+            r#"{"venice_parameters":{"include_venice_system_prompt":false}}"#,
+        ));
+        let c = Config::parse(env(&ok)).unwrap().llm.unwrap();
+        assert_eq!(
+            c.extra_body["venice_parameters"]["include_venice_system_prompt"],
+            false
+        );
+
+        for bad in ["[]", "\"x\"", "1", "{not json"] {
+            let mut all = llm.to_vec();
+            all.push(("LLM_EXTRA_BODY", bad));
+            let err = Config::parse(env(&all)).unwrap_err();
+            assert!(err.contains("LLM_EXTRA_BODY"), "{bad}: {err}");
+        }
+
+        let alone = [
+            ("DATABASE_URL", "postgres://x"),
+            ("POTHOS_CALLER_SECRET", SECRET),
+            ("LLM_EXTRA_BODY", "{}"),
+        ];
+        assert!(Config::parse(env(&alone))
+            .unwrap_err()
+            .contains("LLM_EXTRA_BODY"));
+    }
+
+    /// The commented example in `.env.example`, uncommented and read the way
+    /// `serve` reads `.env`, boots.
+    #[test]
+    fn the_env_example_llm_extra_body_line_boots_once_uncommented() {
+        let line = include_str!("../.env.example")
+            .lines()
+            .find_map(|l| l.strip_prefix("# LLM_EXTRA_BODY="))
+            .expect("the example line");
+        let (_, value) = dotenvy::from_read_iter(format!("LLM_EXTRA_BODY={line}\n").as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let all = [
+            ("DATABASE_URL", "postgres://x"),
+            ("POTHOS_CALLER_SECRET", SECRET),
+            ("LLM_BASE_URL", "http://llm/v1"),
+            ("LLM_API_KEY", "k"),
+            ("LLM_MODEL", "m"),
+            ("LLM_EXTRA_BODY", value.as_str()),
+        ];
+        let c = Config::parse(env(&all)).unwrap().llm.unwrap();
+        assert_eq!(
+            c.extra_body["venice_parameters"]["include_venice_system_prompt"],
+            false
+        );
+    }
+
+    #[test]
     fn concept_max_per_tick_defaults_to_200_and_must_be_positive() {
         let base = [
             ("DATABASE_URL", "postgres://x"),
@@ -655,6 +747,25 @@ mod tests {
         ]))
         .unwrap();
         assert!(!format!("{c:?}").contains("sk-very-secret"));
+    }
+
+    #[test]
+    fn llm_extra_body_values_never_show_in_config_debug() {
+        let c = Config::parse(env(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("POTHOS_CALLER_SECRET", SECRET),
+            ("LLM_BASE_URL", "http://llm/v1"),
+            ("LLM_API_KEY", "k"),
+            ("LLM_MODEL", "m"),
+            ("LLM_EXTRA_BODY", r#"{"provider_token":"tok-very-secret"}"#),
+        ]))
+        .unwrap();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("tok-very-secret"), "{shown}");
+        assert!(
+            shown.contains("provider_token"),
+            "keys stay visible: {shown}"
+        );
     }
 
     #[test]
@@ -781,6 +892,7 @@ mod tests {
             base_url: "http://llm".into(),
             api_key: "k".into(),
             model: "m".into(),
+            extra_body: Default::default(),
         };
         let o = c.with_model(Some("other"));
         assert_eq!(
