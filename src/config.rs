@@ -83,6 +83,8 @@ pub struct Config {
     pub autobio_max_per_tick: i64,
     pub autobio_min_interval: Duration,
     pub autobio_model: Option<String>,
+    /// Most pieces of material one autobio call carries.
+    pub autobio_max_material_per_call: usize,
     pub judge_max_per_tick: i64,
     pub judge_top_k: usize,
     pub judge_model: Option<String>,
@@ -104,6 +106,10 @@ impl std::fmt::Debug for Config {
             .field("autobio_max_per_tick", &self.autobio_max_per_tick)
             .field("autobio_min_interval", &self.autobio_min_interval)
             .field("autobio_model", &self.autobio_model)
+            .field(
+                "autobio_max_material_per_call",
+                &self.autobio_max_material_per_call,
+            )
             .field("judge_max_per_tick", &self.judge_max_per_tick)
             .field("judge_top_k", &self.judge_top_k)
             .field("judge_model", &self.judge_model)
@@ -265,6 +271,11 @@ impl Config {
         // Zero turns that model step off.
         let autobio_max_per_tick =
             non_negative(nonblank("AUTOBIO_MAX_PER_TICK"), "AUTOBIO_MAX_PER_TICK", 50)?;
+        let autobio_max_material_per_call = positive(
+            nonblank("AUTOBIO_MAX_MATERIAL_PER_CALL"),
+            "AUTOBIO_MAX_MATERIAL_PER_CALL",
+            300,
+        )? as usize;
         let judge_max_per_tick =
             non_negative(nonblank("JUDGE_MAX_PER_TICK"), "JUDGE_MAX_PER_TICK", 100)?;
         let judge_top_k = positive(nonblank("JUDGE_TOP_K"), "JUDGE_TOP_K", 10)? as usize;
@@ -297,6 +308,7 @@ impl Config {
             autobio_max_per_tick,
             autobio_min_interval,
             autobio_model: nonblank("AUTOBIO_MODEL"),
+            autobio_max_material_per_call,
             judge_max_per_tick,
             judge_top_k,
             judge_model: nonblank("JUDGE_MODEL"),
@@ -796,11 +808,15 @@ mod tests {
         assert_eq!(c.autobio_max_per_tick, 50);
         assert_eq!(c.autobio_min_interval, Duration::from_secs(3600));
         assert!(c.autobio_model.is_none());
+        assert_eq!(c.autobio_max_material_per_call, 300);
 
         for (k, bad) in [
             ("AUTOBIO_MAX_PER_TICK", "-1"),
             ("AUTOBIO_MAX_PER_TICK", "x"),
             ("AUTOBIO_MIN_INTERVAL_SECS", "-1"),
+            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "0"),
+            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "-1"),
+            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "x"),
         ] {
             let mut all = base.to_vec();
             all.push((k, bad));
@@ -818,11 +834,13 @@ mod tests {
             ("AUTOBIO_MAX_PER_TICK", "5"),
             ("AUTOBIO_MIN_INTERVAL_SECS", "0"),
             ("AUTOBIO_MODEL", "big-model"),
+            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "25"),
         ]);
         let c = Config::parse(env(&all)).unwrap();
         assert_eq!(c.autobio_max_per_tick, 5);
         assert_eq!(c.autobio_min_interval, Duration::ZERO);
         assert_eq!(c.autobio_model.as_deref(), Some("big-model"));
+        assert_eq!(c.autobio_max_material_per_call, 25);
     }
 
     #[test]

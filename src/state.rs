@@ -30,6 +30,7 @@ pub(crate) fn test_state(pool: PgPool) -> AppState {
             autobio_max_per_tick: 50,
             autobio_min_interval: std::time::Duration::from_secs(3600),
             autobio_model: None,
+            autobio_max_material_per_call: 300,
             judge_max_per_tick: 100,
             judge_top_k: 10,
             judge_model: None,

@@ -104,6 +104,7 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
             max_per_tick: state.config.autobio_max_per_tick,
             min_interval: chrono::Duration::from_std(state.config.autobio_min_interval)
                 .expect("interval fits"),
+            max_material: state.config.autobio_max_material_per_call,
         });
     let judge_task = state
         .config

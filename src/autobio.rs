@@ -1,7 +1,18 @@
 //! Keeps each pool member's autobio: one model call per due user, reading
-//! the current entries and the material recorded since the last run, and
-//! answering with add / revise / retire operations. Every operation is
-//! checked on its own; one bad operation never sinks the rest.
+//! the current entries and a batch of the material recorded since the last
+//! window, and answering with add / revise / retire operations. Every
+//! operation is checked on its own; one bad operation never sinks the rest.
+//!
+//! A batch is at most `max_material` pieces, oldest said first. A user with
+//! more waiting is taken in over consecutive ticks, one batch per tick: the
+//! window of material is fixed when the first batch goes out, each batch
+//! starts after the last piece of the one before, and the watermark moves only
+//! when the window is done. A batch goes out without waiting for the interval
+//! only when the one before it was read; any failure makes the user wait like
+//! anyone else, so one whose requests keep failing cannot head every tick. A
+//! failure moves neither the watermark nor the window, so an open window is
+//! retried from the same place; failures that the user's own input can explain
+//! lengthen the wait before it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,7 +20,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use crate::db::autobio::{self as store, Entry, Material, Op, SourceRef, SECTIONS, STATUSES};
+use crate::db::autobio::{
+    self as store, Entry, Material, Op, Progress, SourceRef, SECTIONS, STATUSES,
+};
 use crate::llm::{json_object, LlmClient};
 
 /// Guards against runaway output; not a quality rule.
@@ -20,6 +33,8 @@ pub struct AutobioTask {
     pub language: String,
     pub max_per_tick: i64,
     pub min_interval: chrono::Duration,
+    /// Most pieces of material one call carries.
+    pub max_material: usize,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -259,14 +274,23 @@ fn sources(v: &Value, allowed: &Allowed) -> Option<Vec<SourceRef>> {
     Some(out)
 }
 
-/// Update every due user's autobio, one call each. An unreadable reply, or a
-/// request the provider refuses, writes nothing for that user and stamps
-/// them, and the tick goes on. Any other failed call stamps the user and ends
-/// the tick with what it has done so far, so a dead endpoint costs one call
-/// per tick, not one per user. `Err` only for a database error.
+/// Update every due user's autobio, one call each, over one batch of at most
+/// `max_material` pieces. A user with more waiting keeps an open window and,
+/// once a reply was read, is due again at the next tick without waiting for
+/// the interval; a batch with nothing left in it closes the window without a
+/// call. A readable reply writes its operations and the window's progress, and
+/// resets the user's failure count. An unreadable reply, or a request the
+/// provider refuses, writes nothing for that user, stamps them and counts a
+/// failure against them (which doubles their wait, see `due_users`), and the
+/// tick goes on. A reply that did not arrive whole is counted the same way but
+/// ends the tick, since it may be the endpoint stalling. Any other failed call
+/// stamps the user without counting and ends the tick with what it has done so
+/// far, so a dead endpoint costs one call per tick, not one per user; that
+/// user waits an interval like anyone else, so the next tick starts with
+/// someone else. `Err` only for a database error.
 pub async fn run_once(pool: &PgPool, task: &AutobioTask) -> Result<TickReport, AutobioError> {
     let started = store::db_now(pool).await?;
-    let due = store::due_users(pool, started - task.min_interval, task.max_per_tick).await?;
+    let due = store::due_users(pool, started, task.min_interval, task.max_per_tick).await?;
     let mut report = TickReport::default();
     let system = system_prompt(&task.language);
     let model = task.client.model();
@@ -276,8 +300,30 @@ pub async fn run_once(pool: &PgPool, task: &AutobioTask) -> Result<TickReport, A
         if !store::in_pool_now(pool, d.user_id).await? {
             continue;
         }
+        // An open window keeps its bound and its place; otherwise a new one
+        // opens at the start of this tick.
+        let (until, cursor) = match d.window_until {
+            Some(u) => (u, d.cursor()),
+            None => (started, None),
+        };
+        let all = store::material(pool, d.user_id, d.material_until, until).await?;
+        let (material, more) = store::next_batch(all, cursor.as_ref(), task.max_material);
+        let Some(last) = material.last() else {
+            // Nothing left to send: an open window is done, anything else is a no-op.
+            if d.window_until.is_some() {
+                store::close_window(pool, d.user_id, until).await?;
+            }
+            continue;
+        };
+        let progress = if more {
+            Progress::More {
+                until,
+                after: last.cursor(),
+            }
+        } else {
+            Progress::Done { until }
+        };
         let entries = store::current_entries(pool, d.user_id).await?;
-        let material = store::material(pool, d.user_id, d.material_until).await?;
         let vetoed = store::vetoed_statements(pool, d.user_id).await?;
         let user = user_prompt(started, &entries, &material, &vetoed);
         // Checked again right before the material goes out. The window that
@@ -287,31 +333,52 @@ pub async fn run_once(pool: &PgPool, task: &AutobioTask) -> Result<TickReport, A
             continue;
         }
         report.users += 1;
+        let prompt_chars = system.chars().count() + user.chars().count();
         let completion = match task.client.complete(&system, &user).await {
             Ok(c) => c,
             Err(e) => {
-                store::record_failure(pool, d.user_id, model).await?;
+                let failures = store::record_failure(
+                    pool,
+                    d.user_id,
+                    model,
+                    e.rejects_request() || e.reply_broke(),
+                )
+                .await?;
                 report.failed += 1;
                 if e.rejects_request() {
-                    tracing::warn!(error = %e, user = %d.user_id, "autobio request refused; nothing written");
+                    tracing::warn!(error = %e, user = %d.user_id, failures, material = material.len(), entries = entries.len(), prompt_chars, "autobio request refused; nothing written");
                     continue;
                 }
-                tracing::warn!(error = ?e, "autobio call failed; the rest wait for the next tick");
+                tracing::warn!(error = ?e, user = %d.user_id, failures, material = material.len(), entries = entries.len(), prompt_chars, "autobio call failed; the rest wait for the next tick");
                 return Ok(report);
             }
         };
-        report.tokens += completion.total_tokens.unwrap_or(0);
+        let tokens = completion.total_tokens.unwrap_or(0);
+        let reply_chars = completion.content.chars().count();
+        let finish_reason = completion.finish_reason.as_deref().unwrap_or("");
+        tracing::info!(
+            user = %d.user_id,
+            material = material.len(),
+            entries = entries.len(),
+            prompt_chars,
+            reply_chars,
+            finish_reason,
+            tokens,
+            backlog = more,
+            "autobio call"
+        );
+        report.tokens += tokens;
         match parse(&completion.content, &Allowed::new(&entries, &material)) {
             Ok((ops, skipped)) => {
-                let done = store::apply(pool, d.user_id, &ops, started, model).await?;
+                let done = store::apply(pool, d.user_id, &ops, &progress, model).await?;
                 report.added += done.added;
                 report.revised += done.revised;
                 report.retired += done.retired;
                 report.skipped += skipped;
             }
             Err(e) => {
-                tracing::warn!(error = %e, user = %d.user_id, "unreadable autobio reply; nothing written");
-                store::record_failure(pool, d.user_id, model).await?;
+                let failures = store::record_failure(pool, d.user_id, model, true).await?;
+                tracing::warn!(error = %e, user = %d.user_id, failures, reply_chars, finish_reason, "unreadable autobio reply; nothing written");
                 report.failed += 1;
             }
         }
@@ -332,12 +399,14 @@ mod tests {
     use crate::db::autobio::{self as store, Entry, Material, SourceRef};
 
     fn mat(source: SourceRef, kind: &str, text: &str) -> Material {
+        let at = Utc.with_ymd_and_hms(2026, 9, 14, 8, 0, 0).unwrap();
         Material {
             source,
             kind: kind.into(),
             text: text.into(),
             metadata: None,
-            at: Utc.with_ymd_and_hms(2026, 9, 14, 8, 0, 0).unwrap(),
+            at,
+            said: at,
         }
     }
 
@@ -573,6 +642,7 @@ mod tests {
             language: "en".into(),
             max_per_tick: 50,
             min_interval: chrono::Duration::hours(1),
+            max_material: 300,
         }
     }
 
@@ -587,6 +657,53 @@ mod tests {
         let reqs = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&reqs[n].body).unwrap();
         serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
+    }
+
+    /// The `text` of each piece of material in request `n`, in the order sent.
+    async fn sent_texts(server: &MockServer, n: usize) -> Vec<String> {
+        sent(server, n).await["material"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A reply that changes nothing.
+    fn ok() -> ResponseTemplate {
+        reply(r#"{"ops": []}"#)
+    }
+
+    /// Make the user's last run a year old, so every wait is over.
+    async fn backdate(pool: &PgPool, user: Uuid) {
+        sqlx::query(
+            "UPDATE pothos.autobio_state SET ran_at = ran_at - interval '1 year' WHERE user_id = $1",
+        )
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// One tick against a server that answers every request with `answer` and
+    /// must receive exactly `calls` of them. The server's request log holds
+    /// only this tick's requests afterwards.
+    async fn tick(
+        pool: &PgPool,
+        server: &MockServer,
+        task: &AutobioTask,
+        answer: ResponseTemplate,
+        calls: u64,
+    ) -> TickReport {
+        server.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(answer)
+            .expect(calls)
+            .mount(server)
+            .await;
+        let report = run_once(pool, task).await.unwrap();
+        server.verify().await;
+        report
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -662,6 +779,7 @@ mod tests {
         .await
         .unwrap();
         assert!(until.is_none());
+        assert_eq!(store::tests::progress(&pool, a).await.3, 1);
         // ran_at moved, so the user is not due again inside the interval.
         assert_eq!(
             run_once(&pool, &task(&server)).await.unwrap(),
@@ -693,6 +811,40 @@ mod tests {
             stamped, 1,
             "one call, one user stamped; the other waits for the next tick"
         );
+        let counted: Option<i32> =
+            sqlx::query_scalar("SELECT max(failures) FROM pothos.autobio_state")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            counted,
+            Some(0),
+            "a dead endpoint is not the user's failure"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_reply_whose_body_cannot_be_read_counts_and_ends_the_tick(pool: PgPool) {
+        use crate::db::autobio::tests::{at, fact, join_pool};
+        let server = MockServer::start().await;
+        for _ in 0..2 {
+            let id = Uuid::new_v4();
+            join_pool(&pool, id, true).await;
+            fact(&pool, id, "Singapore", at(0), at(0)).await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+        assert_eq!((r.users, r.failed), (1, 1));
+        let (stamped, failures): (i64, Option<i32>) =
+            sqlx::query_as("SELECT count(*), max(failures) FROM pothos.autobio_state")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((stamped, failures), (1, Some(1)));
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -758,6 +910,7 @@ mod tests {
             "the refused user went first"
         );
         assert!(store::current_entries(&pool, a).await.unwrap().is_empty());
+        assert_eq!(store::tests::progress(&pool, a).await.3, 1);
         assert_eq!(
             store::current_entries(&pool, b).await.unwrap()[0].statement,
             "Lives in Tokyo"
@@ -767,5 +920,265 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stamped, 2);
+    }
+
+    /// Mirror `n` facts `f0`, `f1`, … said at `at(0)`, `at(1)`, … for `user`.
+    async fn facts(pool: &PgPool, user: Uuid, n: u32) -> Vec<Uuid> {
+        use crate::db::autobio::tests::{at, fact};
+        let mut ids = Vec::new();
+        for i in 0..n {
+            ids.push(fact(pool, user, &format!("f{i}"), at(i), at(i)).await);
+        }
+        ids
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_backlog_is_taken_in_one_batch_per_tick_oldest_first(pool: PgPool) {
+        use crate::db::autobio::tests::{at, join_pool, memory};
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        let f = facts(&pool, a, 5).await;
+        let mut t = task(&server);
+        t.max_material = 2;
+
+        let first = reply(
+            serde_json::json!({"ops": [{"op": "add", "section": "basics", "status": "current",
+                "statement": "from the first batch", "sources": [format!("f:{}", f[0])]}]})
+            .to_string(),
+        );
+        let r = tick(&pool, &server, &t, first, 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f0", "f1"]);
+        assert_eq!((r.users, r.added), (1, 1));
+        let (watermark, window, cursor, failures) = store::tests::progress(&pool, a).await;
+        assert_eq!(watermark, None);
+        assert!(window.is_some());
+        assert_eq!(cursor, Some(format!("f:{}", f[1])));
+        assert_eq!(failures, 0);
+
+        // Arriving mid-backlog, it waits for the next window, though it was
+        // said before everything in this one.
+        memory(&pool, a, "late", at(0) - chrono::Duration::days(1)).await;
+
+        // The next batch follows at once, inside the interval, and sees what
+        // the first one wrote.
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f2", "f3"]);
+        let second = sent(&server, 0).await;
+        assert_eq!(second["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(second["entries"][0]["statement"], "from the first batch");
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f4"]);
+        assert_eq!(
+            store::tests::progress(&pool, a).await,
+            (window, None, None, 0),
+            "the watermark moves to the window's bound and the window is gone"
+        );
+
+        // The backlog is done: what arrived meanwhile waits out the interval.
+        assert_eq!(
+            tick(&pool, &server, &t, ok(), 0).await,
+            TickReport::default()
+        );
+        backdate(&pool, a).await;
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["late"]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_window_whose_rest_is_gone_closes_without_a_call(pool: PgPool) {
+        use crate::db::autobio::tests::join_pool;
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        let f = facts(&pool, a, 3).await;
+        let mut t = task(&server);
+        t.max_material = 2;
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f0", "f1"]);
+        let (_, window, _, _) = store::tests::progress(&pool, a).await;
+        assert!(window.is_some());
+
+        sqlx::query("DELETE FROM pothos.fact_mirror WHERE id = $1")
+            .bind(f[2])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = tick(&pool, &server, &t, ok(), 0).await;
+        assert_eq!(r, TickReport::default());
+        assert_eq!(
+            store::tests::progress(&pool, a).await,
+            (window, None, None, 0)
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_fact_said_again_mid_window_waits_for_the_next_window(pool: PgPool) {
+        use crate::db::autobio::tests::{at, fact_seen_again, join_pool};
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        let f = facts(&pool, a, 3).await;
+        let mut t = task(&server);
+        t.max_material = 2;
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f0", "f1"]);
+        let (_, window, _, _) = store::tests::progress(&pool, a).await;
+
+        // Said again, it is recorded after the window's bound and leaves it.
+        fact_seen_again(&pool, f[2], a, at(9)).await;
+        let r = tick(&pool, &server, &t, ok(), 0).await;
+        assert_eq!(r, TickReport::default());
+        assert_eq!(
+            store::tests::progress(&pool, a).await,
+            (window, None, None, 0)
+        );
+
+        backdate(&pool, a).await;
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f2"]);
+        assert_eq!(
+            sent(&server, 0).await["material"][0]["metadata"]["seen_again"],
+            true
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_changed_limit_mid_window_carries_on_from_the_cursor(pool: PgPool) {
+        use crate::db::autobio::tests::join_pool;
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        facts(&pool, a, 5).await;
+        let mut t = task(&server);
+        t.max_material = 2;
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f0", "f1"]);
+
+        t.max_material = 10;
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f2", "f3", "f4"]);
+        let (watermark, window, cursor, failures) = store::tests::progress(&pool, a).await;
+        assert!(watermark.is_some());
+        assert_eq!((window, cursor, failures), (None, None, 0));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_unreadable_reply_mid_window_keeps_the_cursor_and_the_batch_is_sent_again(
+        pool: PgPool,
+    ) {
+        use crate::db::autobio::tests::join_pool;
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        facts(&pool, a, 5).await;
+        let mut t = task(&server);
+        t.max_material = 2;
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f0", "f1"]);
+        let p1 = store::tests::progress(&pool, a).await;
+
+        let r = tick(&pool, &server, &t, reply("sorry, no"), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f2", "f3"]);
+        assert_eq!(r.failed, 1);
+        assert_eq!(
+            store::tests::progress(&pool, a).await,
+            (p1.0, p1.1, p1.2, 1),
+            "the cursor stays and the failure is counted"
+        );
+
+        // An open window does not skip the backoff.
+        assert_eq!(
+            tick(&pool, &server, &t, ok(), 0).await,
+            TickReport::default()
+        );
+
+        backdate(&pool, a).await;
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f2", "f3"]);
+        assert_eq!(store::tests::progress(&pool, a).await.3, 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_endpoint_failure_mid_window_waits_an_interval_and_lets_the_next_user_run(
+        pool: PgPool,
+    ) {
+        use crate::db::autobio::tests::{at, fact, join_pool};
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        facts(&pool, a, 3).await;
+        let mut t = task(&server);
+        t.max_material = 2;
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f0", "f1"]);
+        let p1 = store::tests::progress(&pool, a).await;
+
+        let b = Uuid::new_v4();
+        join_pool(&pool, b, true).await;
+        fact(&pool, b, "b0", at(0), at(0)).await;
+
+        // The call and its two retries all fail: the endpoint, not the user.
+        // `a` heads the queue and the tick ends with them.
+        let r = tick(&pool, &server, &t, ResponseTemplate::new(500), 3).await;
+        assert_eq!((r.users, r.failed), (1, 1));
+        assert_eq!(sent_texts(&server, 0).await, ["f2"]);
+        assert_eq!(store::tests::progress(&pool, a).await, p1);
+
+        // `a` waits an interval like anyone else, so `b` is reached.
+        let r = tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!((r.users, r.failed), (1, 0));
+        assert_eq!(sent_texts(&server, 0).await, ["b0"]);
+
+        backdate(&pool, a).await;
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["f2"]);
+        let (watermark, window, cursor, failures) = store::tests::progress(&pool, a).await;
+        assert!(watermark.is_some());
+        assert_eq!((window, cursor, failures), (None, None, 0));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_window_overtaken_by_the_watermark_is_dropped_without_a_call(pool: PgPool) {
+        use crate::db::autobio::tests::{at, fact, join_pool, memory};
+        let server = MockServer::start().await;
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        fact(&pool, a, "old", at(0), at(0)).await;
+        // A window left behind by a version that moved the watermark past it.
+        let now = store::db_now(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO pothos.autobio_state \
+                (user_id, material_until, ran_at, model, \
+                 window_until, window_at, window_ref, window_live) \
+             VALUES ($1, $2, $3, 'm', $4, $5, 'f:x', true)",
+        )
+        .bind(a)
+        .bind(now)
+        .bind(now - chrono::Duration::days(365))
+        .bind(now - chrono::Duration::hours(1))
+        .bind(at(0))
+        .execute(&pool)
+        .await
+        .unwrap();
+        memory(&pool, a, "new", at(5)).await;
+        let t = task(&server);
+
+        let r = tick(&pool, &server, &t, ok(), 0).await;
+        assert_eq!(r, TickReport::default());
+        assert_eq!(
+            store::tests::progress(&pool, a).await,
+            (Some(now), None, None, 0),
+            "the watermark does not move back"
+        );
+
+        tick(&pool, &server, &t, ok(), 1).await;
+        assert_eq!(sent_texts(&server, 0).await, ["new"]);
     }
 }

@@ -4,15 +4,31 @@
 //!
 //! The material is the fact mirror and the memory mirror. `recorded_at` on
 //! both is this service's clock (a fact's moves again when the engine row
-//! changes); `autobio_state.material_until` is how far a user's entries have
-//! taken it in. The sweeper is the only writer of both tables and runs its
-//! steps in sequence, so every row recorded before the autobio step reads the
-//! clock is already committed. Phrase-ledger rows are matching material, not
-//! autobio material; `o:` refs survive only as the history of old entries.
+//! changes). A run reads one window of it: the rows recorded after
+//! `autobio_state.material_until` (the bound of the last window taken in
+//! whole) and up to the window's own bound. A backlog too large for one call
+//! keeps its window open, with a cursor into the sort order, and is taken in
+//! batches until the window is done; only then does `material_until` move to
+//! the window's bound. The sweeper is the only writer of both tables and runs
+//! its steps in sequence, so every row recorded before the autobio step reads
+//! the clock is already committed. Phrase-ledger rows are matching material,
+//! not autobio material; `o:` refs survive only as the history of old entries.
+//!
+//! `autobio_state.failures` counts the failures in a row that the user's own
+//! input can explain (an unreadable reply, a refused request, a reply that
+//! did not arrive whole). Each one doubles the wait before the next try, up
+//! to `2^MAX_BACKOFF_DOUBLINGS` times the interval, and a reply that is read
+//! resets it. A user is never stopped for good.
+//!
+//! `autobio_state.window_live` is true only after a run whose reply was read
+//! and that left more of its window to take in; that user's next batch does
+//! not wait for the interval. Every failure clears it, counted or not, so an
+//! open window whose last try failed waits like any other user.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use sqlx::postgres::types::PgInterval;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -69,6 +85,27 @@ pub struct Material {
     pub metadata: Option<serde_json::Value>,
     /// When the engine first said it: `first_seen_at` / `engine_created_at`.
     pub at: DateTime<Utc>,
+    /// What material is ordered by: a fact's `last_seen_at`, a memory's
+    /// `engine_created_at`. An old fact said again reads as recent.
+    pub said: DateTime<Utc>,
+}
+
+impl Material {
+    pub fn cursor(&self) -> Cursor {
+        Cursor {
+            at: self.said,
+            tag: self.source.tag(),
+        }
+    }
+}
+
+/// A position in the order material is read in: when it was last said, then
+/// its ref. Field order is the sort order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cursor {
+    /// The material's `said` time (when it was last said), not `Material::at`.
+    pub at: DateTime<Utc>,
+    pub tag: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,10 +119,27 @@ pub struct Entry {
     pub sources: Vec<SourceRef>,
 }
 
+/// A failure doubles the wait at most this many times: 2^6 = 64x the interval.
+pub const MAX_BACKOFF_DOUBLINGS: i32 = 6;
+
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Due {
     pub user_id: Uuid,
     pub material_until: Option<DateTime<Utc>>,
+    pub window_until: Option<DateTime<Utc>>,
+    pub window_at: Option<DateTime<Utc>>,
+    pub window_ref: Option<String>,
+}
+
+impl Due {
+    /// How far the open window has been walked; `None` when there is no open
+    /// window.
+    pub fn cursor(&self) -> Option<Cursor> {
+        Some(Cursor {
+            at: self.window_at?,
+            tag: self.window_ref.clone()?,
+        })
+    }
 }
 
 /// The database clock: every watermark compares with `recorded_at`, which
@@ -95,11 +149,17 @@ pub async fn db_now(pool: &PgPool) -> sqlx::Result<DateTime<Utc>> {
 }
 
 /// Users whose autobio is due: they have a `match_profiles` row (any
-/// `active`), material recorded after their watermark, and no run since
-/// `ran_before`. Oldest pending material first.
+/// `active`), material recorded after their watermark, and have waited long
+/// enough since their last run. The wait is `min_interval` doubled once per
+/// failure counted in a row (see `record_failure`), at most
+/// `MAX_BACKOFF_DOUBLINGS` times. A user who has never run does not wait, and
+/// neither does one whose window is live (see `Progress`): the last batch was
+/// read and the next follows at the next tick. A window whose last try failed
+/// is not live, so it waits like any other. Oldest pending material first.
 pub async fn due_users(
     pool: &PgPool,
-    ran_before: DateTime<Utc>,
+    now: DateTime<Utc>,
+    min_interval: chrono::Duration,
     limit: i64,
 ) -> sqlx::Result<Vec<Due>> {
     sqlx::query_as(
@@ -108,29 +168,35 @@ pub async fn due_users(
             UNION ALL \
             SELECT user_id, recorded_at FROM pothos.memory_mirror \
          ) \
-         SELECT m.user_id, s.material_until \
+         SELECT m.user_id, s.material_until, s.window_until, s.window_at, s.window_ref \
          FROM material m \
          JOIN pothos.match_profiles p USING (user_id) \
          LEFT JOIN pothos.autobio_state s USING (user_id) \
          WHERE (s.material_until IS NULL OR m.recorded_at > s.material_until) \
-           AND (s.ran_at IS NULL OR s.ran_at <= $1) \
-         GROUP BY m.user_id, s.material_until \
+           AND (s.ran_at IS NULL \
+                OR s.window_live \
+                OR s.ran_at <= $1 - $2 * (1 << LEAST(s.failures, $3))) \
+         GROUP BY m.user_id, s.material_until, s.window_until, s.window_at, s.window_ref \
          ORDER BY min(m.recorded_at), m.user_id \
-         LIMIT $2",
+         LIMIT $4",
     )
-    .bind(ran_before)
+    .bind(now)
+    .bind(PgInterval::try_from(min_interval).map_err(sqlx::Error::Encode)?)
+    .bind(MAX_BACKOFF_DOUBLINGS)
     .bind(limit)
     .fetch_all(pool)
     .await
 }
 
-/// One user's material recorded after `after` (all of it when `None`),
-/// oldest last said first: facts order by `last_seen_at`, memories by
-/// `engine_created_at`, so an old fact said again reads as recent.
+/// One user's material recorded after `after` (all of it when `None`) and up
+/// to `until`, oldest last said first: facts order by `last_seen_at`,
+/// memories by `engine_created_at`, so an old fact said again reads as
+/// recent; equal times order by ref.
 pub async fn material(
     pool: &PgPool,
     user_id: Uuid,
     after: Option<DateTime<Utc>>,
+    until: DateTime<Utc>,
 ) -> sqlx::Result<Vec<Material>> {
     #[derive(sqlx::FromRow)]
     struct FactMaterial {
@@ -152,10 +218,12 @@ pub async fn material(
         "SELECT id, content, category, domain, evidence_type, temporality, persistence, \
                 confidence, occurrences, session_count, recurrence, first_seen_at, last_seen_at \
          FROM pothos.fact_mirror \
-         WHERE user_id = $1 AND ($2::timestamptz IS NULL OR recorded_at > $2)",
+         WHERE user_id = $1 AND ($2::timestamptz IS NULL OR recorded_at > $2) \
+           AND recorded_at <= $3",
     )
     .bind(user_id)
     .bind(after)
+    .bind(until)
     .fetch_all(pool)
     .await?;
     type MemoryRow = (
@@ -167,13 +235,15 @@ pub async fn material(
     );
     let memories: Vec<MemoryRow> = sqlx::query_as(
         "SELECT id, category, content, metadata, engine_created_at FROM pothos.memory_mirror \
-             WHERE user_id = $1 AND ($2::timestamptz IS NULL OR recorded_at > $2)",
+             WHERE user_id = $1 AND ($2::timestamptz IS NULL OR recorded_at > $2) \
+               AND recorded_at <= $3",
     )
     .bind(user_id)
     .bind(after)
+    .bind(until)
     .fetch_all(pool)
     .await?;
-    let mut out: Vec<(DateTime<Utc>, Material)> = facts
+    let mut out: Vec<Material> = facts
         .into_iter()
         .map(|f| {
             // A fact first said before the watermark is back because it was
@@ -192,39 +262,47 @@ pub async fn material(
                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 "seen_again": seen_again,
             });
-            (
-                f.last_seen_at,
-                Material {
-                    source: SourceRef::Fact(f.id),
-                    kind: format!("fact/{}", f.category),
-                    text: f.content,
-                    metadata: Some(metadata),
-                    at: f.first_seen_at,
-                },
-            )
+            Material {
+                source: SourceRef::Fact(f.id),
+                kind: format!("fact/{}", f.category),
+                text: f.content,
+                metadata: Some(metadata),
+                at: f.first_seen_at,
+                said: f.last_seen_at,
+            }
         })
         .chain(
             memories
                 .into_iter()
-                .map(|(id, category, text, metadata, at)| {
-                    (
-                        at,
-                        Material {
-                            source: SourceRef::Memory(id),
-                            kind: format!("memory/{category}"),
-                            text,
-                            metadata,
-                            at,
-                        },
-                    )
+                .map(|(id, category, text, metadata, at)| Material {
+                    source: SourceRef::Memory(id),
+                    kind: format!("memory/{category}"),
+                    text,
+                    metadata,
+                    at,
+                    said: at,
                 }),
         )
         .collect();
-    out.sort_by(|(a_ts, a), (b_ts, b)| {
-        a_ts.cmp(b_ts)
-            .then_with(|| a.source.tag().cmp(&b.source.tag()))
-    });
-    Ok(out.into_iter().map(|(_, m)| m).collect())
+    out.sort_by_cached_key(Material::cursor);
+    Ok(out)
+}
+
+/// One batch of a window, from material sorted as `material` returns it:
+/// pieces at or before `after` are dropped, the first `limit` of the rest are
+/// kept, and the flag says whether more remain past them.
+pub fn next_batch(
+    material: Vec<Material>,
+    after: Option<&Cursor>,
+    limit: usize,
+) -> (Vec<Material>, bool) {
+    let mut rest: Vec<Material> = material
+        .into_iter()
+        .filter(|m| after.is_none_or(|a| m.cursor() > *a))
+        .collect();
+    let more = rest.len() > limit;
+    rest.truncate(limit);
+    (rest, more)
 }
 
 /// A user's current entries with their sources, oldest first.
@@ -477,6 +555,16 @@ pub struct Applied {
     pub retired: usize,
 }
 
+/// Where a window stands once a batch has been applied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Progress {
+    /// The window is taken in whole: the watermark moves to its bound.
+    Done { until: DateTime<Utc> },
+    /// Material remains past `after`: the window stays open at its bound and
+    /// is live, so the next batch does not wait for the interval.
+    More { until: DateTime<Utc>, after: Cursor },
+}
+
 /// Whether the user is still in the pool. Takes a share lock on the profile
 /// row, so a concurrent leave waits until the caller's transaction ends.
 async fn in_pool(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<bool> {
@@ -532,7 +620,10 @@ async fn sources_exist(conn: &mut PgConnection, sources: &[SourceRef]) -> sqlx::
     Ok(true)
 }
 
-/// Apply one reply's operations and move the watermark, in one transaction.
+/// Apply one reply's operations, record the window's progress and reset the
+/// failure count, in one transaction. A finished window moves the watermark
+/// and is cleared; an open one is kept at its cursor and made live, and the
+/// watermark stays.
 /// An operation on an entry that is no longer current (the owner deleted it
 /// while the model was answering) is dropped. A user who is no longer in
 /// `match_profiles` (they left while the model was answering) gets nothing
@@ -542,7 +633,7 @@ pub async fn apply(
     pool: &PgPool,
     user_id: Uuid,
     ops: &[Op],
-    material_until: DateTime<Utc>,
+    progress: &Progress,
     model: &str,
 ) -> sqlx::Result<Applied> {
     let mut tx = pool.begin().await?;
@@ -593,40 +684,111 @@ pub async fn apply(
             }
         }
     }
-    record(&mut tx, user_id, Some(material_until), model).await?;
+    record(&mut tx, user_id, progress, model).await?;
     tx.commit().await?;
     Ok(done)
 }
 
-/// A run that wrote nothing: the time is stamped so the user waits a full
-/// interval before the next try; the watermark stays. Writes nothing for a
-/// user who is no longer in `match_profiles`.
-pub async fn record_failure(pool: &PgPool, user_id: Uuid, model: &str) -> sqlx::Result<()> {
+/// A run that wrote nothing: the time is stamped and the model recorded, and
+/// the window stops being live, so the next try waits an interval at least.
+/// The watermark and the window's bound and cursor stay: an open window is
+/// retried from the same place (a first batch that fails has no window yet,
+/// and its retry fixes a new bound). `counted` adds one to the user's failure
+/// count, which lengthens the wait before that try: pass it for a failure the
+/// user's own input can explain (an unreadable reply, a refused request, a
+/// reply that did not arrive whole), not for an endpoint that is down or
+/// refusing every request. Returns the count after the write; `0`, writing
+/// nothing, for a user who is no longer in `match_profiles`.
+pub async fn record_failure(
+    pool: &PgPool,
+    user_id: Uuid,
+    model: &str,
+    counted: bool,
+) -> sqlx::Result<i32> {
     let mut tx = pool.begin().await?;
     if !in_pool(&mut tx, user_id).await? {
-        return Ok(());
+        return Ok(0);
     }
-    record(&mut tx, user_id, None, model).await?;
-    tx.commit().await
+    let failures = sqlx::query_scalar(
+        "INSERT INTO pothos.autobio_state (user_id, ran_at, model, failures) \
+         VALUES ($1, now(), $2, $3) \
+         ON CONFLICT (user_id) DO UPDATE SET \
+            ran_at = now(), model = EXCLUDED.model, window_live = false, \
+            failures = pothos.autobio_state.failures + EXCLUDED.failures \
+         RETURNING failures",
+    )
+    .bind(user_id)
+    .bind(model)
+    .bind(i32::from(counted))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(failures)
 }
 
+/// A run whose reply was read: the window's progress is stored (live while
+/// more of the window remains), the time is stamped, and the failure count
+/// starts over.
 async fn record(
     conn: &mut PgConnection,
     user_id: Uuid,
-    material_until: Option<DateTime<Utc>>,
+    progress: &Progress,
     model: &str,
 ) -> sqlx::Result<()> {
+    match progress {
+        Progress::Done { until } => {
+            sqlx::query(
+                "INSERT INTO pothos.autobio_state (user_id, material_until, ran_at, model) \
+                 VALUES ($1, $2, now(), $3) \
+                 ON CONFLICT (user_id) DO UPDATE SET \
+                    material_until = EXCLUDED.material_until, \
+                    window_until = NULL, window_at = NULL, window_ref = NULL, \
+                    window_live = false, \
+                    ran_at = now(), model = EXCLUDED.model, failures = 0",
+            )
+            .bind(user_id)
+            .bind(until)
+            .bind(model)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Progress::More { until, after } => {
+            sqlx::query(
+                "INSERT INTO pothos.autobio_state \
+                    (user_id, ran_at, model, window_until, window_at, window_ref, window_live) \
+                 VALUES ($1, now(), $2, $3, $4, $5, true) \
+                 ON CONFLICT (user_id) DO UPDATE SET \
+                    window_until = EXCLUDED.window_until, \
+                    window_at = EXCLUDED.window_at, window_ref = EXCLUDED.window_ref, \
+                    window_live = true, \
+                    ran_at = now(), model = EXCLUDED.model, failures = 0",
+            )
+            .bind(user_id)
+            .bind(model)
+            .bind(until)
+            .bind(after.at)
+            .bind(&after.tag)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Close an open window that has no material left: the watermark moves to
+/// `until` (never backwards, so a window left behind by a version that moved
+/// the watermark past it is dropped), the window is cleared and stops being
+/// live, and nothing else is touched. A user with no state row gets none.
+pub async fn close_window(pool: &PgPool, user_id: Uuid, until: DateTime<Utc>) -> sqlx::Result<()> {
     sqlx::query(
-        "INSERT INTO pothos.autobio_state (user_id, material_until, ran_at, model) \
-         VALUES ($1, $2, now(), $3) \
-         ON CONFLICT (user_id) DO UPDATE SET \
-            material_until = COALESCE(EXCLUDED.material_until, pothos.autobio_state.material_until), \
-            ran_at = now(), model = EXCLUDED.model",
+        "UPDATE pothos.autobio_state SET \
+            material_until = GREATEST(material_until, $2), \
+            window_until = NULL, window_at = NULL, window_ref = NULL, window_live = false \
+         WHERE user_id = $1",
     )
     .bind(user_id)
-    .bind(material_until)
-    .bind(model)
-    .execute(&mut *conn)
+    .bind(until)
+    .execute(pool)
     .await?;
     Ok(())
 }
@@ -936,7 +1098,9 @@ pub(crate) mod tests {
         let other = Uuid::new_v4();
         fact(&pool, other, "not mine", at(0), at(0)).await;
 
-        let all = material(&pool, a, None).await.unwrap();
+        let all = material(&pool, a, None, db_now(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(all.len(), 1);
         let got = &all[0];
         assert_eq!(got.source, SourceRef::Fact(f));
@@ -967,13 +1131,17 @@ pub(crate) mod tests {
         let a = Uuid::new_v4();
         let f = fact(&pool, a, "plays weekend jazz", at(0), at(0)).await;
         let watermark = db_now(&pool).await.unwrap();
-        assert!(material(&pool, a, Some(watermark))
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            material(&pool, a, Some(watermark), db_now(&pool).await.unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         fact_seen_again(&pool, f, a, at(5)).await;
-        let later = material(&pool, a, Some(watermark)).await.unwrap();
+        let later = material(&pool, a, Some(watermark), db_now(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].source, SourceRef::Fact(f));
         let meta = later[0].metadata.as_ref().unwrap();
@@ -990,13 +1158,35 @@ pub(crate) mod tests {
         let f = fact(&pool, a, "plays weekend jazz", at(0), at(9)).await;
         let m = memory(&pool, a, "likes hiking", at(7)).await;
 
-        let all = material(&pool, a, None).await.unwrap();
+        let all = material(&pool, a, None, db_now(&pool).await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             all.iter().map(|x| x.source).collect::<Vec<_>>(),
             vec![SourceRef::Memory(m), SourceRef::Fact(f)]
         );
         assert_eq!(all[1].at, at(0), "`at` still shows the first time");
         assert_eq!(all[0].metadata.as_ref().unwrap()["domain"], "hobby");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn material_breaks_equal_said_times_by_ref(pool: PgPool) {
+        let a = Uuid::new_v4();
+        fact(&pool, a, "plays weekend jazz", at(0), at(0)).await;
+        for text in ["likes hiking", "reads on trains", "cooks on sundays"] {
+            memory(&pool, a, text, at(0)).await;
+        }
+
+        let all = material(&pool, a, None, db_now(&pool).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|x| x.said == at(0)));
+        let tags: Vec<String> = all.iter().map(|x| x.source.tag()).collect();
+        let mut sorted = tags.clone();
+        sorted.sort();
+        assert_eq!(tags, sorted);
+        assert!(tags[0].starts_with("f:"));
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -1029,9 +1219,14 @@ pub(crate) mod tests {
         .unwrap();
 
         // Oldest pending material first; an active:false row still counts as joined.
-        let due = due_users(&pool, now - chrono::Duration::hours(1), 10)
-            .await
-            .unwrap();
+        let due = due_users(
+            &pool,
+            now - chrono::Duration::hours(1),
+            chrono::Duration::zero(),
+            10,
+        )
+        .await
+        .unwrap();
         let ids: Vec<Uuid> = due.iter().map(|d| d.user_id).collect();
         assert_eq!(ids, vec![fresh, inactive]);
         assert!(
@@ -1042,7 +1237,9 @@ pub(crate) mod tests {
 
         // The interval has passed for `waiting`, but nothing new has arrived: not due.
         let elapsed = db_now(&pool).await.unwrap();
-        let idle = due_users(&pool, elapsed, 10).await.unwrap();
+        let idle = due_users(&pool, elapsed, chrono::Duration::zero(), 10)
+            .await
+            .unwrap();
         assert!(
             !idle.iter().any(|d| d.user_id == waiting),
             "no new material, not due"
@@ -1051,15 +1248,29 @@ pub(crate) mod tests {
         // New material for `waiting`: still not due inside the interval, due after it.
         memory(&pool, waiting, "took up pottery", at(5)).await;
         let later = db_now(&pool).await.unwrap();
-        let inside = due_users(&pool, now - chrono::Duration::hours(1), 10)
+        let inside = due_users(
+            &pool,
+            now - chrono::Duration::hours(1),
+            chrono::Duration::zero(),
+            10,
+        )
+        .await
+        .unwrap();
+        assert!(!inside.iter().any(|d| d.user_id == waiting));
+        let past = due_users(&pool, later, chrono::Duration::zero(), 10)
             .await
             .unwrap();
-        assert!(!inside.iter().any(|d| d.user_id == waiting));
-        let past = due_users(&pool, later, 10).await.unwrap();
         let w = past.iter().find(|d| d.user_id == waiting).unwrap();
         assert_eq!(w.material_until, Some(now));
 
-        assert_eq!(due_users(&pool, later, 1).await.unwrap().len(), 1, "limit");
+        assert_eq!(
+            due_users(&pool, later, chrono::Duration::zero(), 1)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "limit"
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -1162,6 +1373,26 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    /// `(material_until, window_until, window_ref, failures)`.
+    pub(crate) async fn progress(
+        pool: &PgPool,
+        user: Uuid,
+    ) -> (
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        i32,
+    ) {
+        sqlx::query_as(
+            "SELECT material_until, window_until, window_ref, failures \
+             FROM pothos.autobio_state WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn apply_adds_revises_and_retires_and_moves_the_watermark(pool: PgPool) {
         let a = Uuid::new_v4();
@@ -1179,7 +1410,7 @@ pub(crate) mod tests {
                 statement: "Has been single for two years".into(),
                 sources: vec![SourceRef::Fact(f)],
             }],
-            until,
+            &Progress::Done { until },
             "m1",
         )
         .await
@@ -1208,7 +1439,7 @@ pub(crate) mod tests {
                 },
                 Op::Retire { entry: doomed },
             ],
-            until2,
+            &Progress::Done { until: until2 },
             "m2",
         )
         .await
@@ -1278,7 +1509,7 @@ pub(crate) mod tests {
                 statement: "Used to go out for jazz".into(),
                 sources: vec![SourceRef::Memory(m)],
             }],
-            until,
+            &Progress::Done { until },
             "m",
         )
         .await
@@ -1319,7 +1550,7 @@ pub(crate) mod tests {
                 },
                 Op::Retire { entry: e },
             ],
-            until,
+            &Progress::Done { until },
             "m",
         )
         .await
@@ -1339,11 +1570,13 @@ pub(crate) mod tests {
     async fn a_failed_run_stamps_the_time_and_keeps_the_watermark(pool: PgPool) {
         let a = Uuid::new_v4();
         join_pool(&pool, a, true).await;
-        record_failure(&pool, a, "m").await.unwrap();
+        record_failure(&pool, a, "m", true).await.unwrap();
         assert_eq!(state(&pool, a).await, (None, "m".to_string()));
         let until = db_now(&pool).await.unwrap();
-        apply(&pool, a, &[], until, "m").await.unwrap();
-        record_failure(&pool, a, "m2").await.unwrap();
+        apply(&pool, a, &[], &Progress::Done { until }, "m")
+            .await
+            .unwrap();
+        record_failure(&pool, a, "m2", true).await.unwrap();
         assert_eq!(state(&pool, a).await, (Some(until), "m2".to_string()));
     }
 
@@ -1374,7 +1607,7 @@ pub(crate) mod tests {
                 add("Plays jazz on weekends", SourceRef::Fact(f)),
                 add("Likes hiking", SourceRef::Memory(m)),
             ],
-            until,
+            &Progress::Done { until },
             "m",
         )
         .await
@@ -1409,7 +1642,7 @@ pub(crate) mod tests {
                 statement: "Has been single for two years".into(),
                 sources: vec![SourceRef::Fact(f)],
             }],
-            until,
+            &Progress::Done { until },
             "m",
         )
         .await
@@ -1431,7 +1664,7 @@ pub(crate) mod tests {
                 .unwrap();
         assert_eq!(states, 0, "apply leaves no watermark");
 
-        record_failure(&pool, a, "m").await.unwrap();
+        record_failure(&pool, a, "m", true).await.unwrap();
         let states: i64 =
             sqlx::query_scalar("SELECT count(*) FROM pothos.autobio_state WHERE user_id = $1")
                 .bind(a)
@@ -1439,5 +1672,399 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         assert_eq!(states, 0, "record_failure leaves no state row");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_counted_failure_doubles_the_wait_up_to_the_cap(pool: PgPool) {
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        fact(&pool, a, "plays weekend jazz", at(0), at(0)).await;
+        for n in 1..=3 {
+            assert_eq!(record_failure(&pool, a, "m", true).await.unwrap(), n);
+        }
+        let ran: DateTime<Utc> =
+            sqlx::query_scalar("SELECT ran_at FROM pothos.autobio_state WHERE user_id = $1")
+                .bind(a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let hour = chrono::Duration::hours(1);
+        let sec = chrono::Duration::seconds(1);
+        let due = |now, interval| {
+            let pool = pool.clone();
+            async move {
+                due_users(&pool, now, interval, 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.user_id == a)
+            }
+        };
+        assert!(!due(ran + hour * 8 - sec, hour).await, "three failures: 8x");
+        assert!(due(ran + hour * 8, hour).await);
+
+        sqlx::query("UPDATE pothos.autobio_state SET failures = 1000 WHERE user_id = $1")
+            .bind(a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!due(ran + hour * 64 - sec, hour).await, "capped at 64x");
+        assert!(due(ran + hour * 64, hour).await);
+        assert!(
+            due(ran, chrono::Duration::zero()).await,
+            "a zero interval never waits"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_a_counted_failure_counts_and_a_read_reply_resets_it(pool: PgPool) {
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        assert_eq!(record_failure(&pool, a, "m", false).await.unwrap(), 0);
+        assert_eq!(record_failure(&pool, a, "m", true).await.unwrap(), 1);
+        assert_eq!(record_failure(&pool, a, "m", false).await.unwrap(), 1);
+        assert_eq!(progress(&pool, a).await.3, 1);
+        let until = db_now(&pool).await.unwrap();
+        apply(&pool, a, &[], &Progress::Done { until }, "m")
+            .await
+            .unwrap();
+        assert_eq!(progress(&pool, a).await, (Some(until), None, None, 0));
+
+        let gone = Uuid::new_v4();
+        assert_eq!(
+            record_failure(&pool, gone, "m", true).await.unwrap(),
+            0,
+            "not in the pool"
+        );
+    }
+
+    /// `(window_until, window_at, window_ref)`.
+    async fn window_columns(
+        pool: &PgPool,
+        user: Uuid,
+    ) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>, Option<String>) {
+        sqlx::query_as(
+            "SELECT window_until, window_at, window_ref FROM pothos.autobio_state WHERE user_id = $1",
+        )
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn window_live(pool: &PgPool, user: Uuid) -> bool {
+        sqlx::query_scalar("SELECT window_live FROM pothos.autobio_state WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn ran_at(pool: &PgPool, user: Uuid) -> DateTime<Utc> {
+        sqlx::query_scalar("SELECT ran_at FROM pothos.autobio_state WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_a_live_window_skips_the_wait(pool: PgPool) {
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        fact(&pool, a, "plays weekend jazz", at(0), at(0)).await;
+        let now = db_now(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO pothos.autobio_state \
+                (user_id, ran_at, model, window_until, window_at, window_ref, window_live) \
+             VALUES ($1, $2, 'm', $2, $3, 'f:x', true)",
+        )
+        .bind(a)
+        .bind(now)
+        .bind(at(0))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let hour = chrono::Duration::hours(1);
+        let sec = chrono::Duration::seconds(1);
+        let due_at = |t| {
+            let pool = pool.clone();
+            async move {
+                due_users(&pool, t, hour, 10)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.user_id == a)
+            }
+        };
+
+        let due = due_users(&pool, now, hour, 10).await.unwrap();
+        assert_eq!(
+            due.len(),
+            1,
+            "ran a moment ago, but its last batch was read"
+        );
+        assert_eq!(
+            (
+                due[0].material_until,
+                due[0].window_until,
+                due[0].window_at,
+                due[0].window_ref.as_deref()
+            ),
+            (None, Some(now), Some(at(0)), Some("f:x"))
+        );
+
+        // A failure that is not counted still ends the free pass; the window stays.
+        assert_eq!(record_failure(&pool, a, "m", false).await.unwrap(), 0);
+        assert!(!window_live(&pool, a).await);
+        assert_eq!(
+            window_columns(&pool, a).await,
+            (Some(now), Some(at(0)), Some("f:x".into()))
+        );
+        let ran = ran_at(&pool, a).await;
+        assert!(!due_at(ran + hour - sec).await, "waits one interval");
+        assert!(due_at(ran + hour).await);
+
+        // A counted one lengthens the wait as well.
+        assert_eq!(record_failure(&pool, a, "m", true).await.unwrap(), 1);
+        let ran = ran_at(&pool, a).await;
+        assert!(!due_at(ran + hour * 2 - sec).await, "waits two intervals");
+        assert!(due_at(ran + hour * 2).await);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_window_is_whole_or_absent(pool: PgPool) {
+        let half = sqlx::query(
+            "INSERT INTO pothos.autobio_state (user_id, ran_at, model, window_until) \
+             VALUES ($1, now(), 'm', now())",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            half.as_database_error().and_then(|e| e.constraint()),
+            Some("autobio_state_window_whole")
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_live_window_needs_a_window(pool: PgPool) {
+        let live = sqlx::query(
+            "INSERT INTO pothos.autobio_state (user_id, ran_at, model, window_live) \
+             VALUES ($1, now(), 'm', true)",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            live.as_database_error().and_then(|e| e.constraint()),
+            Some("autobio_state_window_live_has_window")
+        );
+    }
+
+    fn mem_at(n: u128, said: DateTime<Utc>) -> Material {
+        Material {
+            source: SourceRef::Memory(Uuid::from_u128(n)),
+            kind: "memory/preference".into(),
+            text: n.to_string(),
+            metadata: None,
+            at: said,
+            said,
+        }
+    }
+
+    fn texts(m: &[Material]) -> Vec<&str> {
+        m.iter().map(|x| x.text.as_str()).collect()
+    }
+
+    #[test]
+    fn next_batch_cuts_after_the_cursor_and_splits_equal_times_by_ref() {
+        // A bulk import: every piece said at the same moment.
+        let all: Vec<Material> = (1..=5).map(|n| mem_at(n, at(0))).collect();
+        let (first, more) = next_batch(all.clone(), None, 2);
+        assert_eq!((texts(&first), more), (vec!["1", "2"], true));
+        let (second, more) = next_batch(all.clone(), Some(&first[1].cursor()), 2);
+        assert_eq!((texts(&second), more), (vec!["3", "4"], true));
+        let (third, more) = next_batch(all.clone(), Some(&second[1].cursor()), 2);
+        assert_eq!((texts(&third), more), (vec!["5"], false));
+        // A different limit mid-window carries on from the cursor.
+        let (rest, more) = next_batch(all.clone(), Some(&first[1].cursor()), 10);
+        assert_eq!((texts(&rest), more), (vec!["3", "4", "5"], false));
+        // Exactly the limit left: nothing more.
+        let (exact, more) = next_batch(all, Some(&first[1].cursor()), 3);
+        assert_eq!((texts(&exact), more), (vec!["3", "4", "5"], false));
+        assert_eq!(next_batch(vec![], None, 2), (vec![], false));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn material_stops_at_the_window_bound_and_carries_its_sort_time(pool: PgPool) {
+        let a = Uuid::new_v4();
+        let f = fact(&pool, a, "plays weekend jazz", at(0), at(3)).await;
+        let until = db_now(&pool).await.unwrap();
+        let m = memory(&pool, a, "likes hiking", at(7)).await;
+
+        let window = material(&pool, a, None, until).await.unwrap();
+        assert_eq!(window.len(), 1, "the memory was mirrored after the bound");
+        assert_eq!((window[0].at, window[0].said), (at(0), at(3)));
+        assert_eq!(
+            window[0].cursor(),
+            Cursor {
+                at: at(3),
+                tag: format!("f:{f}")
+            }
+        );
+
+        let both = material(&pool, a, None, db_now(&pool).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            both[1].cursor(),
+            Cursor {
+                at: at(7),
+                tag: format!("m:{m}")
+            }
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn apply_keeps_the_watermark_while_the_window_is_open_and_moves_it_when_done(
+        pool: PgPool,
+    ) {
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        fact(&pool, a, "plays weekend jazz", at(0), at(3)).await;
+        let until = db_now(&pool).await.unwrap();
+        let after = Cursor {
+            at: at(3),
+            tag: "f:x".into(),
+        };
+
+        apply(
+            &pool,
+            a,
+            &[],
+            &Progress::More {
+                until,
+                after: after.clone(),
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            progress(&pool, a).await,
+            (None, Some(until), Some("f:x".into()), 0)
+        );
+        assert!(
+            window_live(&pool, a).await,
+            "its batch was read, more waits"
+        );
+        let due = due_users(&pool, until, chrono::Duration::hours(1), 10)
+            .await
+            .unwrap();
+        assert_eq!(due[0].cursor(), Some(after.clone()));
+
+        // A failure leaves the window where it is, but the next batch waits.
+        assert_eq!(record_failure(&pool, a, "m", true).await.unwrap(), 1);
+        assert_eq!(
+            progress(&pool, a).await,
+            (None, Some(until), Some("f:x".into()), 1)
+        );
+        assert!(!window_live(&pool, a).await);
+
+        apply(
+            &pool,
+            a,
+            &[],
+            &Progress::More {
+                until,
+                after: after.clone(),
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+        assert!(
+            window_live(&pool, a).await,
+            "a read reply makes it live again"
+        );
+
+        apply(&pool, a, &[], &Progress::Done { until }, "m")
+            .await
+            .unwrap();
+        assert_eq!(progress(&pool, a).await, (Some(until), None, None, 0));
+        assert!(!window_live(&pool, a).await);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn close_window_moves_the_watermark_and_touches_nothing_else(pool: PgPool) {
+        let a = Uuid::new_v4();
+        join_pool(&pool, a, true).await;
+        let until = db_now(&pool).await.unwrap();
+        let after = Cursor {
+            at: at(3),
+            tag: "f:x".into(),
+        };
+        apply(&pool, a, &[], &Progress::More { until, after }, "m")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pothos.autobio_state SET failures = 2, ran_at = $2 WHERE user_id = $1")
+            .bind(a)
+            .bind(at(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(window_live(&pool, a).await);
+
+        close_window(&pool, a, until).await.unwrap();
+        assert_eq!(progress(&pool, a).await, (Some(until), None, None, 2));
+        assert!(!window_live(&pool, a).await);
+        let ran: DateTime<Utc> =
+            sqlx::query_scalar("SELECT ran_at FROM pothos.autobio_state WHERE user_id = $1")
+                .bind(a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ran, at(1));
+
+        // A window left behind by an older version that moved the watermark past it.
+        let stale = until - chrono::Duration::hours(1);
+        let after = Cursor {
+            at: at(3),
+            tag: "f:x".into(),
+        };
+        apply(
+            &pool,
+            a,
+            &[],
+            &Progress::More {
+                until: stale,
+                after,
+            },
+            "m",
+        )
+        .await
+        .unwrap();
+        assert!(window_live(&pool, a).await);
+        close_window(&pool, a, stale).await.unwrap();
+        assert_eq!(
+            progress(&pool, a).await,
+            (Some(until), None, None, 0),
+            "never backwards"
+        );
+        assert!(!window_live(&pool, a).await);
+
+        let stranger = Uuid::new_v4();
+        close_window(&pool, stranger, until).await.unwrap();
+        let rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pothos.autobio_state WHERE user_id = $1")
+                .bind(stranger)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0);
     }
 }

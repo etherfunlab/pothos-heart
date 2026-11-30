@@ -42,12 +42,27 @@ impl LlmError {
             Self::NoContent => true,
         }
     }
+
+    /// The reply did not arrive whole: the call hit the client's total timeout
+    /// (either the provider took the request and never finished answering, or
+    /// the request never got through connecting before that timeout), or a 200
+    /// came back whose body could not be read. An error the OS reports as a
+    /// connect failure is not this. The same input is likely to break it again,
+    /// unlike an endpoint that is unreachable or refusing every request.
+    pub fn reply_broke(&self) -> bool {
+        match self {
+            Self::Http(e) => (e.is_timeout() && !e.is_connect()) || e.is_decode() || e.is_body(),
+            Self::Status(_) | Self::NoContent => false,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Completion {
     pub content: String,
     pub total_tokens: Option<u64>,
+    /// The provider's `choices[0].finish_reason`; `None` when it is omitted, null, or not a string.
+    pub finish_reason: Option<String>,
 }
 
 pub struct LlmClient {
@@ -139,15 +154,15 @@ impl LlmClient {
             return Err(LlmError::Status(res.status().as_u16()));
         }
         let body: ChatResponse = res.json().await?;
-        let content = body
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or(LlmError::NoContent)?;
+        let choice = body.choices.into_iter().next().ok_or(LlmError::NoContent)?;
+        let content = choice.message.content.ok_or(LlmError::NoContent)?;
         Ok(Completion {
             content,
             total_tokens: body.usage.and_then(|u| u.total_tokens),
+            finish_reason: match choice.finish_reason {
+                Some(serde_json::Value::String(reason)) => Some(reason),
+                _ => None,
+            },
         })
     }
 }
@@ -173,6 +188,8 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: Message,
+    // Read as any JSON value: it is only logged, so a provider's odd type must not fail the call.
+    finish_reason: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +235,51 @@ mod tests {
         assert!(LlmError::NoContent.rejects_request());
         for s in [401, 402, 408, 429, 500, 503] {
             assert!(!LlmError::Status(s).rejects_request(), "{s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_broke_is_a_timeout_or_an_unreadable_body_not_a_dead_endpoint() {
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(reply("late").set_delay(Duration::from_millis(500)))
+            .mount(&slow)
+            .await;
+        let err = LlmClient::build(&cfg(&slow), Duration::from_millis(100), Duration::ZERO)
+            .complete("S", "U")
+            .await
+            .unwrap_err();
+        assert!(err.reply_broke(), "{err:?}");
+
+        let garbled = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&garbled)
+            .await;
+        let err = LlmClient::for_test(&cfg(&garbled))
+            .complete("S", "U")
+            .await
+            .unwrap_err();
+        assert!(err.reply_broke(), "{err:?}");
+
+        // Nothing listening: the endpoint, not the request.
+        let dead = LlmConfig {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            ..cfg(&garbled)
+        };
+        let err = LlmClient::for_test(&dead)
+            .complete("S", "U")
+            .await
+            .unwrap_err();
+        assert!(!err.reply_broke(), "{err:?}");
+
+        for e in [
+            LlmError::Status(500),
+            LlmError::Status(429),
+            LlmError::Status(403),
+            LlmError::NoContent,
+        ] {
+            assert!(!e.reply_broke(), "{e:?}");
         }
     }
 
@@ -418,6 +480,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, LlmError::NoContent), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn finish_reason_is_read_when_the_provider_sends_one() {
+        for (sent, want) in [
+            (
+                serde_json::json!({"message": {"content": "hi"}, "finish_reason": "length"}),
+                Some("length"),
+            ),
+            (
+                serde_json::json!({"message": {"content": "hi"}, "finish_reason": null}),
+                None,
+            ),
+            (serde_json::json!({"message": {"content": "hi"}}), None),
+            (
+                serde_json::json!({"message": {"content": "hi"}, "finish_reason": 0}),
+                None,
+            ),
+            (
+                serde_json::json!({"message": {"content": "hi"}, "finish_reason": {"reason": "stop"}}),
+                None,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"choices": [sent]})),
+                )
+                .mount(&server)
+                .await;
+            let c = LlmClient::for_test(&cfg(&server))
+                .complete("S", "U")
+                .await
+                .unwrap();
+            assert_eq!(
+                (c.content.as_str(), c.finish_reason.as_deref()),
+                ("hi", want)
+            );
+        }
     }
 
     #[test]
