@@ -1,7 +1,7 @@
 //! The engine's erasure stream, honored locally. A tombstone removes
 //! everything mirrored from the engine about that user and everything derived
-//! from it here (autobio, verdicts, queued pairs). `match_profiles` is the
-//! product layer's row and stays; the product layer deletes it through
+//! from it here (concept decisions, verdicts, queued pairs). `match_profiles`
+//! is the product layer's row and stays; the product layer deletes it through
 //! `DELETE /v1/profiles` when the account goes.
 
 use chrono::{DateTime, Utc};
@@ -33,12 +33,9 @@ pub async fn apply_page(pool: &PgPool, rows: &[ErasureRow]) -> sqlx::Result<()> 
     let mut tx = pool.begin().await?;
     for r in rows {
         for sql in [
-            "DELETE FROM pothos.insight_mirror WHERE user_id = $1",
-            "DELETE FROM pothos.observed_phrases WHERE user_id = $1",
+            // The concept decisions go with their views (ON DELETE CASCADE).
+            "DELETE FROM pothos.view_mirror WHERE user_id = $1",
             "DELETE FROM pothos.memory_mirror WHERE user_id = $1",
-            "DELETE FROM pothos.fact_mirror WHERE user_id = $1",
-            "DELETE FROM pothos.autobio_entries WHERE user_id = $1",
-            "DELETE FROM pothos.autobio_state WHERE user_id = $1",
             "DELETE FROM pothos.pair_verdicts WHERE user_lo = $1 OR user_hi = $1",
             "DELETE FROM pothos.judge_queue WHERE user_lo = $1 OR user_hi = $1",
         ] {
@@ -62,107 +59,45 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::db::profiles::{self, ProfileWrite};
+    use crate::db::testkit;
 
+    /// A user in the pool with a filed view, a memory, a verdict and a queued pair.
     async fn seed_user(pool: &PgPool) -> Uuid {
         let u = Uuid::new_v4();
-        profiles::upsert(
-            pool,
-            u,
-            &ProfileWrite {
-                gender: "f".into(),
-                seeking_genders: vec!["m".into()],
-                birth_date: None,
-                country: None,
-                region: None,
-                city: None,
-                age_min: None,
-                age_max: None,
-                active: true,
-            },
-        )
-        .await
-        .unwrap();
-        crate::db::mirror::upsert_one(
-            pool,
-            &crate::db::mirror::MirrorRow {
-                user_id: u,
-                interests: vec!["jazz".into()],
-                personality_traits: vec![],
-                deal_breakers: vec![],
-                engine_updated_at: Utc.with_ymd_and_hms(2026, 10, 15, 12, 0, 0).unwrap(),
-            },
-        )
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO pothos.memory_mirror (id, user_id, content, category, engine_created_at) \
-             VALUES ($1, $2, 'c', 'fact', now())",
-        )
-        .bind(Uuid::new_v4())
-        .bind(u)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO pothos.fact_mirror \
-                (id, user_id, content, category, domain, evidence_type, temporality, \
-                 persistence, confidence, occurrences, session_count, recurrence, \
-                 first_seen_at, last_seen_at) \
-             VALUES ($1, $2, 'c', 'fact', 'other', 'explicit_statement', 'current', \
-                     'stable', 'high', 1, 1, 'once', now(), now())",
-        )
-        .bind(Uuid::new_v4())
-        .bind(u)
-        .execute(pool)
-        .await
-        .unwrap();
-        for retired in ["NULL", "now()"] {
-            sqlx::query(&format!(
-                "INSERT INTO pothos.autobio_entries (user_id, section, status, statement, retired_at, retired_reason) \
-                 VALUES ($1, 'life', 'current', 'listens to jazz', {retired}, {})",
-                if retired == "NULL" { "NULL" } else { "'vetoed'" }
-            ))
-            .bind(u)
-            .execute(pool)
-            .await
-            .unwrap();
-        }
-        sqlx::query(
-            "INSERT INTO pothos.autobio_state (user_id, ran_at, model) VALUES ($1, now(), 'm')",
-        )
-        .bind(u)
-        .execute(pool)
-        .await
-        .unwrap();
+        testkit::join_pool(pool, u, true).await;
+        let view = testkit::view(pool, u, "taste", "likes old jazz", Some("high")).await;
+        testkit::decide(pool, view, &["jazz"]).await;
+        testkit::memory(pool, u, Some("everyday"), "c").await;
         let other = Uuid::new_v4();
-        let (lo, hi) = if u < other { (u, other) } else { (other, u) };
+        testkit::verdict(pool, u, other).await;
         sqlx::query(
-            "INSERT INTO pothos.pair_verdicts (user_lo, user_hi, lo_version, hi_version, grade, rationale, model) \
-             VALUES ($1, $2, now(), now(), 'promising', 'r', 'm')",
+            "INSERT INTO pothos.judge_queue (user_lo, user_hi) VALUES (LEAST($1, $2), GREATEST($1, $2))",
         )
-        .bind(lo)
-        .bind(hi)
+        .bind(u)
+        .bind(other)
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO pothos.judge_queue (user_lo, user_hi) VALUES ($1, $2)")
-            .bind(lo)
-            .bind(hi)
-            .execute(pool)
-            .await
-            .unwrap();
         u
+    }
+
+    async fn rows(pool: &PgPool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM pothos.{table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     async fn count(pool: &PgPool, table: &str, type_: &str, user: Uuid) -> i64 {
         let sql = match type_ {
             "user" => format!("SELECT count(*) FROM pothos.{table} WHERE user_id = $1"),
-            _ => format!(
-                "SELECT count(*) FROM pothos.{table} WHERE user_lo = $1 OR user_hi = $1"
-            ),
+            _ => format!("SELECT count(*) FROM pothos.{table} WHERE user_lo = $1 OR user_hi = $1"),
         };
-        sqlx::query_scalar(&sql).bind(user).fetch_one(pool).await.unwrap()
+        sqlx::query_scalar(&sql)
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     fn tombstone(user_id: Uuid) -> ErasureRow {
@@ -178,19 +113,15 @@ mod tests {
 
         apply_page(&pool, &[tombstone(u)]).await.unwrap();
 
-        for table in [
-            "insight_mirror",
-            "observed_phrases",
-            "memory_mirror",
-            "fact_mirror",
-            "autobio_entries",
-            "autobio_state",
-        ] {
+        for table in ["view_mirror", "memory_mirror"] {
             assert_eq!(count(&pool, table, "user", u).await, 0, "{table}");
         }
-        for table in ["pair_verdicts", "judge_queue"] {
-            assert_eq!(count(&pool, table, "pair", u).await, 0, "{table}");
+        for table in ["view_decisions", "view_concepts"] {
+            assert_eq!(rows(&pool, table).await, 0, "{table}");
         }
+        assert_eq!(testkit::verdicts_naming(&pool, u).await, 0);
+        assert_eq!(count(&pool, "judge_queue", "pair", u).await, 0);
+        assert_eq!(rows(&pool, "concepts").await, 1, "the vocabulary stays");
         assert_eq!(
             count(&pool, "match_profiles", "user", u).await,
             1,
@@ -236,10 +167,11 @@ mod tests {
 
         assert!(apply_page(&pool, &[tombstone(u)]).await.is_err());
         assert_eq!(
-            count(&pool, "insight_mirror", "user", u).await,
+            count(&pool, "view_mirror", "user", u).await,
             1,
             "deletes rolled back with the failed cursor update"
         );
+        assert_eq!(testkit::verdicts_naming(&pool, u).await, 1);
         assert!(load_cursor(&pool).await.unwrap().is_none());
     }
 }

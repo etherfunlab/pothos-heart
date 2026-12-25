@@ -1,13 +1,15 @@
 //! The engine's row-deletion stream, honored locally. A tombstone names one
-//! memory or fact its owner deleted: the mirrored row goes, the id is kept so
-//! a late changes page cannot bring it back, and an autobio entry left without
-//! any source is retired. A user who lost an entry loses their verdicts too:
-//! a rationale quotes both autobios.
+//! row its owner deleted. For a view or a memory, the mirrored row goes and
+//! the id is kept so a late changes page cannot bring it back. Whatever the
+//! judge may have read shrinks → every verdict naming that user goes: the
+//! deleted row was a confident view or a usable memory.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::verdicts;
+use super::views::CONFIDENT;
 use crate::engine_client::{RowDeletion, RowDeletionCursor};
 
 pub async fn load_cursor(pool: &PgPool) -> sqlx::Result<Option<RowDeletionCursor>> {
@@ -25,33 +27,43 @@ pub async fn load_cursor(pool: &PgPool) -> sqlx::Result<Option<RowDeletionCursor
 /// Apply every tombstone and move the cursor to the last one, in one
 /// transaction. Rows must arrive in the engine's `(deleted_at, id)` order.
 /// Idempotent: a repeated tombstone, or one for a row never mirrored, deletes
-/// nothing and still advances the cursor. A kind other than `memory` or
-/// `fact` is skipped. An empty slice is a no-op.
+/// nothing and still advances the cursor. A kind other than `view` or `memory`
+/// is skipped. An empty slice is a no-op.
 pub async fn apply_page(pool: &PgPool, rows: &[RowDeletion]) -> sqlx::Result<()> {
     let Some(last) = rows.last() else {
         return Ok(());
     };
     let mut tx = pool.begin().await?;
-    // Entries that cited a row deleted in this page.
-    let mut cut: Vec<i64> = Vec::new();
+    // Owners who lose something the judge may have read.
+    let mut shrunk: Vec<Uuid> = Vec::new();
     for r in rows {
-        let (mirror, sources, column) = match r.kind.as_str() {
-            "memory" => ("memory_mirror", "autobio_memory_sources", "memory_id"),
-            "fact" => ("fact_mirror", "autobio_fact_sources", "fact_id"),
+        match r.kind.as_str() {
+            "view" => {
+                // Its decision and topics go with it (ON DELETE CASCADE).
+                let gone: Option<(Uuid, bool)> = sqlx::query_as(
+                    "DELETE FROM pothos.view_mirror WHERE id = $1 \
+                     RETURNING user_id, COALESCE(level = ANY($2), false)",
+                )
+                .bind(r.id)
+                .bind(&CONFIDENT[..])
+                .fetch_optional(&mut *tx)
+                .await?;
+                shrunk.extend(gone.and_then(|(owner, confident)| confident.then_some(owner)));
+            }
+            "memory" => {
+                let owner: Option<Uuid> =
+                    sqlx::query_scalar("SELECT user_id FROM pothos.usable_memories WHERE id = $1")
+                        .bind(r.id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                shrunk.extend(owner);
+                sqlx::query("DELETE FROM pothos.memory_mirror WHERE id = $1")
+                    .bind(r.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             _ => continue,
-        };
-        let entries: Vec<i64> = sqlx::query_scalar(&format!(
-            "SELECT entry_id FROM pothos.{sources} WHERE {column} = $1"
-        ))
-        .bind(r.id)
-        .fetch_all(&mut *tx)
-        .await?;
-        cut.extend(entries);
-        // The source links go with the mirror row (ON DELETE CASCADE).
-        sqlx::query(&format!("DELETE FROM pothos.{mirror} WHERE id = $1"))
-            .bind(r.id)
-            .execute(&mut *tx)
-            .await?;
+        }
         sqlx::query(
             "INSERT INTO pothos.row_tombstones (kind, id, deleted_at) VALUES ($1, $2, $3) \
              ON CONFLICT (kind, id) DO NOTHING",
@@ -62,27 +74,8 @@ pub async fn apply_page(pool: &PgPool, rows: &[RowDeletion]) -> sqlx::Result<()>
         .execute(&mut *tx)
         .await?;
     }
-    if !cut.is_empty() {
-        let users: Vec<Uuid> = sqlx::query_scalar(
-            "UPDATE pothos.autobio_entries e \
-             SET retired_at = now(), retired_reason = 'source_deleted' \
-             WHERE e.id = ANY($1) AND e.retired_at IS NULL \
-               AND NOT EXISTS (SELECT 1 FROM pothos.autobio_fact_sources s WHERE s.entry_id = e.id) \
-               AND NOT EXISTS (SELECT 1 FROM pothos.autobio_memory_sources s WHERE s.entry_id = e.id) \
-               AND NOT EXISTS (SELECT 1 FROM pothos.autobio_observed_sources s WHERE s.entry_id = e.id) \
-             RETURNING e.user_id",
-        )
-        .bind(&cut)
-        .fetch_all(&mut *tx)
-        .await?;
-        if !users.is_empty() {
-            sqlx::query(
-                "DELETE FROM pothos.pair_verdicts WHERE user_lo = ANY($1) OR user_hi = ANY($1)",
-            )
-            .bind(&users)
-            .execute(&mut *tx)
-            .await?;
-        }
+    if !shrunk.is_empty() {
+        verdicts::delete_for_users(&mut tx, &shrunk).await?;
     }
     sqlx::query(
         "UPDATE pothos.row_deletion_cursor SET last_deleted_at = $1, last_id = $2, synced_at = now() WHERE id = 1",
@@ -101,8 +94,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::db::autobio::tests::{entry, export, fact, join_pool, memory, observed_id};
-    use crate::db::autobio::{current_entries, veto, vetoed_statements};
+    use crate::db::{testkit, views};
+    use crate::engine_client::ViewRow;
 
     fn at(min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 10, 12, min, 0).unwrap()
@@ -116,23 +109,12 @@ mod tests {
         }
     }
 
-    async fn cite(pool: &PgPool, table: &str, entry: i64, id: Uuid) {
-        sqlx::query(&format!("INSERT INTO pothos.{table} VALUES ($1, $2)"))
-            .bind(entry)
+    async fn mirrored(pool: &PgPool, id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pothos.memory_mirror WHERE id = $1)")
             .bind(id)
-            .execute(pool)
+            .fetch_one(pool)
             .await
-            .unwrap();
-    }
-
-    async fn exists(pool: &PgPool, table: &str, id: Uuid) -> bool {
-        sqlx::query_scalar(&format!(
-            "SELECT EXISTS (SELECT 1 FROM pothos.{table} WHERE id = $1)"
-        ))
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+            .unwrap()
     }
 
     async fn tombstones(pool: &PgPool) -> Vec<(String, Uuid)> {
@@ -142,249 +124,194 @@ mod tests {
             .unwrap()
     }
 
-    async fn retirement(pool: &PgPool, entry: i64) -> (Option<String>, Option<DateTime<Utc>>) {
-        sqlx::query_as(
-            "SELECT retired_reason, retired_at FROM pothos.autobio_entries WHERE id = $1",
-        )
-        .bind(entry)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
-    async fn version(pool: &PgPool, user: Uuid) -> DateTime<Utc> {
-        sqlx::query_scalar("SELECT version FROM pothos.autobio_versions WHERE user_id = $1")
-            .bind(user)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-
-    async fn verdict(pool: &PgPool, a: Uuid, b: Uuid) {
-        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-        sqlx::query(
-            "INSERT INTO pothos.pair_verdicts (user_lo, user_hi, lo_version, hi_version, grade, rationale, model) \
-             VALUES ($1, $2, now(), now(), 'promising', 'r', 'm')",
-        )
-        .bind(lo)
-        .bind(hi)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO pothos.judge_queue (user_lo, user_hi) VALUES ($1, $2)")
-            .bind(lo)
-            .bind(hi)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-
-    async fn pairs(pool: &PgPool, table: &str, user: Uuid) -> i64 {
-        sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM pothos.{table} WHERE user_lo = $1 OR user_hi = $1"
-        ))
-        .bind(user)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
     #[sqlx::test(migrations = "./migrations")]
-    async fn a_tombstone_drops_the_mirror_row_and_keeps_its_id(pool: PgPool) {
+    async fn a_memory_tombstone_drops_the_mirror_row_and_keeps_its_id(pool: PgPool) {
         let u = Uuid::new_v4();
-        let m = memory(&pool, u, "likes jazz", at(0)).await;
-        let f = fact(&pool, u, "likes jazz", at(0), at(0)).await;
-        let kept = fact(&pool, u, "hikes", at(0), at(0)).await;
+        let m = testkit::memory(&pool, u, Some("everyday"), "likes jazz").await;
+        let kept = testkit::memory(&pool, u, Some("everyday"), "hikes").await;
 
-        apply_page(&pool, &[tomb("memory", m, 1), tomb("fact", f, 2)])
-            .await
-            .unwrap();
+        apply_page(&pool, &[tomb("memory", m, 1)]).await.unwrap();
 
-        assert!(!exists(&pool, "memory_mirror", m).await);
-        assert!(!exists(&pool, "fact_mirror", f).await);
-        assert!(exists(&pool, "fact_mirror", kept).await);
-        let mut want = vec![("fact".to_string(), f), ("memory".to_string(), m)];
-        want.sort();
-        assert_eq!(tombstones(&pool).await, want);
+        assert!(!mirrored(&pool, m).await);
+        assert!(mirrored(&pool, kept).await);
+        assert_eq!(tombstones(&pool).await, vec![("memory".to_string(), m)]);
         let cur = load_cursor(&pool).await.unwrap().unwrap();
-        assert_eq!((cur.deleted_at, cur.id), (at(2), f));
+        assert_eq!((cur.deleted_at, cur.id), (at(1), m));
+
+        // The page again: nothing left to delete, nothing changes.
+        apply_page(&pool, &[tomb("memory", m, 1)]).await.unwrap();
+        assert!(mirrored(&pool, kept).await);
+        assert_eq!(tombstones(&pool).await.len(), 1);
+    }
+
+    async fn count(pool: &PgPool, table: &str, column: &str, id: Uuid) -> i64 {
+        sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM pothos.{table} WHERE {column} = $1"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A verdict for `owner` on either side of a pair, and one for a pair
+    /// without them. Returns a user of the latter.
+    async fn verdicts_around(pool: &PgPool, owner: Uuid) -> Uuid {
+        let (other, third) = (Uuid::new_v4(), Uuid::new_v4());
+        testkit::verdict(pool, owner, Uuid::nil()).await;
+        testkit::verdict(pool, owner, Uuid::max()).await;
+        testkit::verdict(pool, other, third).await;
+        third
+    }
+
+    fn view_row(id: Uuid, user_id: Uuid, level: &str) -> ViewRow {
+        ViewRow {
+            id,
+            user_id,
+            category: "love".into(),
+            statement: "Believes in marriage.".into(),
+            level: Some(level.into()),
+            updated_at: at(0),
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn an_unknown_id_stores_the_tombstone_and_moves_the_cursor(pool: PgPool) {
-        let id = Uuid::new_v4();
-        apply_page(&pool, &[tomb("fact", id, 1)]).await.unwrap();
-        assert_eq!(tombstones(&pool).await, vec![("fact".to_string(), id)]);
+    async fn a_view_tombstone_drops_the_row_its_decision_and_keeps_the_id(pool: PgPool) {
+        let u = Uuid::new_v4();
+        let v = testkit::view(&pool, u, "love", "Believes in marriage.", Some("mid")).await;
+        let kept = testkit::view(&pool, u, "life", "Gets up early.", Some("mid")).await;
+        testkit::decide(&pool, v, &["marriage"]).await;
+        testkit::decide(&pool, kept, &["mornings"]).await;
+
+        apply_page(&pool, &[tomb("view", v, 1)]).await.unwrap();
+
+        for (table, column) in [
+            ("view_mirror", "id"),
+            ("view_decisions", "view_id"),
+            ("view_concepts", "view_id"),
+        ] {
+            assert_eq!(count(&pool, table, column, v).await, 0, "{table}");
+            assert_eq!(count(&pool, table, column, kept).await, 1, "{table}");
+        }
+        assert_eq!(tombstones(&pool).await, vec![("view".to_string(), v)]);
+        assert_eq!(load_cursor(&pool).await.unwrap().unwrap().id, v);
+
+        // A late changes page cannot bring it back.
+        views::apply_page(&pool, &[view_row(v, u, "mid")])
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "view_mirror", "id", v).await, 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn deleting_a_confident_view_clears_its_owners_verdicts(pool: PgPool) {
+        for level in ["mid", "high"] {
+            let owner = Uuid::new_v4();
+            let v = testkit::view(&pool, owner, "love", "s", Some(level)).await;
+            let third = verdicts_around(&pool, owner).await;
+
+            apply_page(&pool, &[tomb("view", v, 1)]).await.unwrap();
+
+            assert_eq!(testkit::verdicts_naming(&pool, owner).await, 0, "{level}");
+            assert_eq!(testkit::verdicts_naming(&pool, third).await, 1, "{level}");
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn deleting_a_view_that_was_not_confident_keeps_the_verdicts(pool: PgPool) {
+        for level in [Some("low"), Some("past"), None] {
+            let owner = Uuid::new_v4();
+            let v = testkit::view(&pool, owner, "love", "s", level).await;
+            verdicts_around(&pool, owner).await;
+
+            apply_page(&pool, &[tomb("view", v, 1)]).await.unwrap();
+
+            assert_eq!(count(&pool, "view_mirror", "id", v).await, 0, "{level:?}");
+            assert_eq!(testkit::verdicts_naming(&pool, owner).await, 2, "{level:?}");
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_view_demoted_then_deleted_clears_once(pool: PgPool) {
+        let (owner, v, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        views::apply_page(&pool, &[view_row(v, owner, "mid")])
+            .await
+            .unwrap();
+        testkit::verdict(&pool, owner, other).await;
+
+        views::apply_page(&pool, &[view_row(v, owner, "low")])
+            .await
+            .unwrap();
+        assert_eq!(testkit::verdicts_naming(&pool, owner).await, 0);
+
+        testkit::verdict(&pool, owner, other).await;
+        apply_page(&pool, &[tomb("view", v, 1)]).await.unwrap();
+        assert_eq!(testkit::verdicts_naming(&pool, owner).await, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn deleting_a_usable_memory_clears_its_owners_verdicts(pool: PgPool) {
+        for domain in ["romance", "hobby"] {
+            let owner = Uuid::new_v4();
+            let m = testkit::memory(&pool, owner, Some(domain), "c").await;
+            let third = verdicts_around(&pool, owner).await;
+
+            apply_page(&pool, &[tomb("memory", m, 1)]).await.unwrap();
+
+            assert!(!mirrored(&pool, m).await);
+            assert_eq!(testkit::verdicts_naming(&pool, owner).await, 0, "{domain}");
+            assert_eq!(testkit::verdicts_naming(&pool, third).await, 1, "{domain}");
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn deleting_an_unused_memory_keeps_the_verdicts(pool: PgPool) {
+        for domain in [Some("career"), None] {
+            let owner = Uuid::new_v4();
+            let m = testkit::memory(&pool, owner, domain, "c").await;
+            verdicts_around(&pool, owner).await;
+
+            apply_page(&pool, &[tomb("memory", m, 1)]).await.unwrap();
+
+            assert!(!mirrored(&pool, m).await);
+            assert_eq!(
+                testkit::verdicts_naming(&pool, owner).await,
+                2,
+                "{domain:?}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_memory_tombstone_for_an_id_never_mirrored_is_only_recorded(pool: PgPool) {
+        let (u, id) = (Uuid::new_v4(), Uuid::new_v4());
+        let kept = testkit::memory(&pool, u, Some("everyday"), "hikes").await;
+        testkit::verdict(&pool, u, Uuid::new_v4()).await;
+
+        apply_page(&pool, &[tomb("memory", id, 1)]).await.unwrap();
+
+        assert!(mirrored(&pool, kept).await);
+        assert_eq!(testkit::verdicts_naming(&pool, u).await, 1);
+        assert_eq!(tombstones(&pool).await, vec![("memory".to_string(), id)]);
         assert_eq!(load_cursor(&pool).await.unwrap().unwrap().id, id);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn an_unknown_kind_is_skipped_and_not_stored(pool: PgPool) {
+    async fn another_kind_is_skipped_and_the_cursor_still_moves(pool: PgPool) {
         let u = Uuid::new_v4();
-        // The same id as a mirrored fact: a foreign kind must not touch it.
-        let f = fact(&pool, u, "hikes", at(0), at(0)).await;
-        apply_page(&pool, &[tomb("journal", f, 1)]).await.unwrap();
-        assert!(exists(&pool, "fact_mirror", f).await);
+        // The same ids as mirrored rows: a foreign kind must not touch them.
+        let m = testkit::memory(&pool, u, Some("everyday"), "hikes").await;
+        let v = testkit::view(&pool, u, "love", "s", Some("mid")).await;
+        testkit::verdict(&pool, u, Uuid::new_v4()).await;
+
+        apply_page(&pool, &[tomb("fact", m, 1), tomb("whatever", v, 2)])
+            .await
+            .unwrap();
+
+        assert!(mirrored(&pool, m).await);
+        assert_eq!(count(&pool, "view_mirror", "id", v).await, 1);
+        assert_eq!(testkit::verdicts_naming(&pool, u).await, 1);
         assert!(tombstones(&pool).await.is_empty());
-        assert_eq!(load_cursor(&pool).await.unwrap().unwrap().id, f);
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn an_entry_losing_its_only_source_retires_as_source_deleted(pool: PgPool) {
-        let u = Uuid::new_v4();
-        join_pool(&pool, u, true).await;
-        let f = fact(&pool, u, "likes jazz", at(0), at(0)).await;
-        let m = memory(&pool, u, "hikes on weekends", at(0)).await;
-        let by_fact = entry(&pool, u, "life", "Likes jazz.").await;
-        let by_memory = entry(&pool, u, "life", "Hikes on weekends.").await;
-        let other = entry(&pool, u, "life", "Works nights.").await;
-        cite(&pool, "autobio_fact_sources", by_fact, f).await;
-        cite(&pool, "autobio_memory_sources", by_memory, m).await;
-        cite(
-            &pool,
-            "autobio_fact_sources",
-            other,
-            fact(&pool, u, "works nights", at(0), at(0)).await,
-        )
-        .await;
-        let before = version(&pool, u).await;
-
-        apply_page(&pool, &[tomb("fact", f, 1), tomb("memory", m, 2)])
-            .await
-            .unwrap();
-
-        let current: Vec<i64> = current_entries(&pool, u)
-            .await
-            .unwrap()
-            .iter()
-            .map(|e| e.id)
-            .collect();
-        assert_eq!(current, vec![other]);
-        for e in [by_fact, by_memory] {
-            assert_eq!(
-                retirement(&pool, e).await.0.as_deref(),
-                Some("source_deleted")
-            );
-        }
-        assert!(
-            version(&pool, u).await > before,
-            "the autobio version moved"
-        );
-        assert!(
-            vetoed_statements(&pool, u).await.unwrap().is_empty(),
-            "a source deletion is not the owner's veto"
-        );
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn an_entry_with_another_source_stays(pool: PgPool) {
-        let u = Uuid::new_v4();
-        join_pool(&pool, u, true).await;
-        export(&pool, u, at(0), &["jazz"]).await;
-        let phrase = observed_id(&pool, u, "interests", "jazz").await;
-        let (f1, f2, f3) = (
-            fact(&pool, u, "likes jazz", at(0), at(0)).await,
-            fact(&pool, u, "goes to jazz bars", at(0), at(0)).await,
-            fact(&pool, u, "plays the sax", at(0), at(0)).await,
-        );
-        let two_facts = entry(&pool, u, "life", "Likes jazz.").await;
-        cite(&pool, "autobio_fact_sources", two_facts, f1).await;
-        cite(&pool, "autobio_fact_sources", two_facts, f2).await;
-        let with_phrase = entry(&pool, u, "life", "Plays the sax.").await;
-        cite(&pool, "autobio_fact_sources", with_phrase, f3).await;
-        sqlx::query("INSERT INTO pothos.autobio_observed_sources VALUES ($1, $2)")
-            .bind(with_phrase)
-            .bind(phrase)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let other = Uuid::new_v4();
-        verdict(&pool, u, other).await;
-        let before = version(&pool, u).await;
-
-        apply_page(&pool, &[tomb("fact", f1, 1), tomb("fact", f3, 2)])
-            .await
-            .unwrap();
-
-        assert_eq!(current_entries(&pool, u).await.unwrap().len(), 2);
-        assert_eq!(version(&pool, u).await, before);
-        assert_eq!(
-            pairs(&pool, "pair_verdicts", u).await,
-            1,
-            "no entry retired"
-        );
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn two_sources_of_one_entry_in_one_page_retire_it_once(pool: PgPool) {
-        let u = Uuid::new_v4();
-        join_pool(&pool, u, true).await;
-        let f = fact(&pool, u, "likes jazz", at(0), at(0)).await;
-        let m = memory(&pool, u, "likes jazz", at(0)).await;
-        let e = entry(&pool, u, "life", "Likes jazz.").await;
-        cite(&pool, "autobio_fact_sources", e, f).await;
-        cite(&pool, "autobio_memory_sources", e, m).await;
-
-        apply_page(&pool, &[tomb("fact", f, 1), tomb("memory", m, 2)])
-            .await
-            .unwrap();
-        let first = retirement(&pool, e).await;
-        assert_eq!(first.0.as_deref(), Some("source_deleted"));
-
-        // The page again: nothing left to cut, nothing changes.
-        apply_page(&pool, &[tomb("fact", f, 1), tomb("memory", m, 2)])
-            .await
-            .unwrap();
-        assert_eq!(retirement(&pool, e).await, first);
-        assert_eq!(tombstones(&pool).await.len(), 2);
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_retired_entry_keeps_its_reason(pool: PgPool) {
-        let u = Uuid::new_v4();
-        join_pool(&pool, u, true).await;
-        let f = fact(&pool, u, "likes jazz", at(0), at(0)).await;
-        let e = entry(&pool, u, "life", "Likes jazz.").await;
-        cite(&pool, "autobio_fact_sources", e, f).await;
-        assert!(veto(&pool, u, e).await.unwrap());
-        let before = retirement(&pool, e).await;
-
-        apply_page(&pool, &[tomb("fact", f, 1)]).await.unwrap();
-
-        assert_eq!(retirement(&pool, e).await, before);
-        assert_eq!(before.0.as_deref(), Some("vetoed"));
-        assert_eq!(
-            vetoed_statements(&pool, u).await.unwrap(),
-            vec!["Likes jazz.".to_string()]
-        );
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_retirement_drops_the_users_verdicts_and_spares_others(pool: PgPool) {
-        let (a, b, c, d) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        join_pool(&pool, a, true).await;
-        let f = fact(&pool, a, "likes jazz", at(0), at(0)).await;
-        let e = entry(&pool, a, "life", "Likes jazz.").await;
-        cite(&pool, "autobio_fact_sources", e, f).await;
-        verdict(&pool, a, b).await;
-        // The user on each side of a pair, whatever the random ids' order.
-        verdict(&pool, a, Uuid::nil()).await;
-        verdict(&pool, a, Uuid::max()).await;
-        verdict(&pool, c, d).await;
-
-        apply_page(&pool, &[tomb("fact", f, 1)]).await.unwrap();
-
-        assert_eq!(pairs(&pool, "pair_verdicts", a).await, 0);
-        assert_eq!(
-            pairs(&pool, "judge_queue", a).await,
-            3,
-            "the queue is left alone"
-        );
-        assert_eq!(pairs(&pool, "pair_verdicts", c).await, 1);
+        assert_eq!(load_cursor(&pool).await.unwrap().unwrap().id, v);
     }
 }

@@ -128,7 +128,7 @@ async fn put_profile(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Remove a user from the match pool. Their autobio and every verdict naming them are deleted with it; the mirrored engine data stays.
+/// Remove a user from the match pool. Every verdict naming them and the concept decisions of their views are deleted with it; the mirrored engine data stays.
 #[utoipa::path(
     delete,
     path = "/v1/profiles/{user_id}",
@@ -327,7 +327,10 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}");
             let message = json["message"].as_str().unwrap();
-            assert!(message.contains(field) && message.contains(needle), "{message}");
+            assert!(
+                message.contains(field) && message.contains(needle),
+                "{message}"
+            );
         }
 
         let mut inverted = valid();
@@ -500,9 +503,27 @@ mod tests {
         );
     }
 
+    async fn rows(pool: &sqlx::PgPool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM pothos.{table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn queue(pool: &sqlx::PgPool, a: Uuid, b: Uuid) {
+        sqlx::query(
+            "INSERT INTO pothos.judge_queue (user_lo, user_hi) VALUES (LEAST($1, $2), GREATEST($1, $2))",
+        )
+        .bind(a)
+        .bind(b)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     #[sqlx::test(migrations = "./migrations")]
-    async fn leaving_the_pool_removes_autobio_data_but_not_the_mirrors(pool: sqlx::PgPool) {
-        use crate::db::autobio::tests::{at, entry, export};
+    async fn leaving_the_pool_drops_the_concept_decisions_and_keeps_the_mirror(pool: sqlx::PgPool) {
+        use crate::db::testkit;
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for id in [a, b] {
             send(
@@ -512,103 +533,73 @@ mod tests {
                 Some(valid()),
             )
             .await;
-            entry(&pool, id, "life", "x").await;
+            let filed = testkit::view(&pool, id, "love", "wants to marry", Some("high")).await;
+            testkit::decide(&pool, filed, &["marriage"]).await;
+            let no_topic = testkit::view(&pool, id, "taste", "likes rain", Some("mid")).await;
+            testkit::decide(&pool, no_topic, &[]).await;
+            testkit::memory(&pool, id, Some("everyday"), "c").await;
         }
-        export(&pool, a, at(0), &["jazz"]).await;
-        sqlx::query(
-            "INSERT INTO pothos.autobio_state (user_id, material_until, ran_at, model) VALUES ($1, now(), now(), 'm')",
-        )
-        .bind(a)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let (lo, hi) = crate::db::verdicts::pair(a, b);
-        let (lo2, hi2) = crate::db::verdicts::pair(b, c);
-        for (x, y) in [(lo, hi), (lo2, hi2)] {
-            sqlx::query(
-                "INSERT INTO pothos.pair_verdicts (user_lo, user_hi, lo_version, hi_version, grade, rationale, model) \
-                 VALUES ($1, $2, now(), now(), 'promising', 'r', 'm')",
-            )
-            .bind(x)
-            .bind(y)
-            .execute(&pool)
-            .await
-            .unwrap();
-            sqlx::query("INSERT INTO pothos.judge_queue (user_lo, user_hi) VALUES ($1, $2)")
-                .bind(x)
-                .bind(y)
-                .execute(&pool)
-                .await
-                .unwrap();
+        for (x, y) in [(a, b), (b, c)] {
+            testkit::verdict(&pool, x, y).await;
+            queue(&pool, x, y).await;
         }
 
         let (status, _) = send(pool.clone(), "DELETE", &format!("/v1/profiles/{a}"), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
-        let count = |sql: &'static str| {
+        let decided = |user: Uuid| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(sql)
-                    .bind(a)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap()
-            }
-        };
-        assert_eq!(
-            count("SELECT count(*) FROM pothos.autobio_entries WHERE user_id = $1").await,
-            0
-        );
-        assert_eq!(
-            count("SELECT count(*) FROM pothos.autobio_state WHERE user_id = $1").await,
-            0
-        );
-        assert_eq!(
-            count("SELECT count(*) FROM pothos.pair_verdicts WHERE user_lo = $1 OR user_hi = $1")
-                .await,
-            0
-        );
-        assert_eq!(
-            count("SELECT count(*) FROM pothos.judge_queue WHERE user_lo = $1 OR user_hi = $1")
-                .await,
-            0
-        );
-        assert_eq!(
-            count("SELECT count(*) FROM pothos.observed_phrases WHERE user_id = $1").await,
-            1,
-            "mirror kept"
-        );
-        let others: i64 = sqlx::query_scalar("SELECT count(*) FROM pothos.pair_verdicts")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(others, 1, "the b–c verdict stays");
-        assert_eq!(
-            crate::db::autobio::current_entries(&pool, b)
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM pothos.view_decisions d \
+                     JOIN pothos.view_mirror v ON v.id = d.view_id WHERE v.user_id = $1",
+                )
+                .bind(user)
+                .fetch_one(&pool)
                 .await
                 .unwrap()
-                .len(),
-            1
+            }
+        };
+        assert_eq!(decided(a).await, 0);
+        assert_eq!(decided(b).await, 2, "another user's decisions stay");
+        assert_eq!(rows(&pool, "view_concepts").await, 1, "b's filed view");
+        assert_eq!(rows(&pool, "view_mirror").await, 4, "the view mirror stays");
+        assert_eq!(
+            rows(&pool, "memory_mirror").await,
+            2,
+            "the memory mirror stays"
+        );
+        assert_eq!(rows(&pool, "concepts").await, 1, "the vocabulary stays");
+        assert_eq!(testkit::verdicts_naming(&pool, a).await, 0);
+        assert_eq!(
+            testkit::verdicts_naming(&pool, b).await,
+            1,
+            "the b–c verdict stays"
+        );
+        assert_eq!(
+            rows(&pool, "judge_queue").await,
+            1,
+            "the b–c pair stays queued"
         );
     }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn a_repeated_delete_clears_leftovers_and_still_404s(pool: sqlx::PgPool) {
-        use crate::db::autobio::tests::entry;
-        let a = Uuid::new_v4();
-        // Left already: no profile row, but an autobio entry survived.
-        entry(&pool, a, "life", "x").await;
+        use crate::db::testkit;
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        // Left already: no profile row, but a decision, a verdict and a queued pair survived.
+        let view = testkit::view(&pool, a, "love", "wants to marry", Some("high")).await;
+        testkit::decide(&pool, view, &["marriage"]).await;
+        testkit::verdict(&pool, a, b).await;
+        queue(&pool, a, b).await;
 
         let (status, body) = send(pool.clone(), "DELETE", &format!("/v1/profiles/{a}"), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "not_in_pool");
-        let left: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM pothos.autobio_entries WHERE user_id = $1")
-                .bind(a)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(left, 0, "the leftover entry is removed");
+        for table in ["view_decisions", "pair_verdicts", "judge_queue"] {
+            assert_eq!(rows(&pool, table).await, 0, "{table}");
+        }
+        assert_eq!(rows(&pool, "view_mirror").await, 1);
     }
 
     #[sqlx::test(migrations = "./migrations")]

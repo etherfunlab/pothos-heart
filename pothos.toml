@@ -1,9 +1,18 @@
-# Soft-score weights. Overlap coefficient per array dimension, geo by level;
-# the weighted sum is divided by the weight total, so score ∈ [0, 1].
+# Soft-score weights: one per view category, plus geo. All eight are required.
+# A category scores the overlap coefficient of the topics two people's views
+# fall under; geo scores by level. The weighted sum is divided by the weight
+# total, so score ∈ [0, 1].
+# A category at 0 is switched off entirely: its views are not filed under
+# topics, not scored, and not shown to the judge.
 # Starting values — tune against real reads, not against this week's users.
 [weights]
-interests = 0.5
-personality_traits = 0.3
+kink = 0.3
+love = 0.3
+values = 0.1
+life = 0.1
+world = 0.1
+taste = 0.1
+friendship = 0.05
 geo = 0.2
 
 # Credit for the finest matching geo level, each between 0 and 1. Country must
@@ -14,10 +23,10 @@ region = 0.6
 country = 0.3
 
 # Concept step: the language new concept labels are written in. Existing
-# labels are reused whatever language a phrase is in.
+# labels are reused whatever language a view is in.
 [concepts]
 label_language = "en"
 
-# Autobio and judge: the language entries and rationales are written in.
-[autobio]
+# Judge: the language its rationale is written in.
+[judge]
 language = "en"

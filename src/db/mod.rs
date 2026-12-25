@@ -5,16 +5,14 @@
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-pub mod autobio;
 pub mod candidates;
 pub mod concepts;
 pub mod erasures;
-pub mod facts;
 pub mod memories;
-pub mod mirror;
 pub mod profiles;
 pub mod row_deletions;
 pub mod verdicts;
+pub mod views;
 
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new().max_connections(8).connect(url).await
@@ -46,14 +44,134 @@ pub async fn migrate(url: &str) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Rows that the tests of several modules seed the same way.
 #[cfg(test)]
-mod tests {
-    use chrono::{DateTime, TimeZone, Utc};
+pub(crate) mod testkit {
     use sqlx::PgPool;
     use uuid::Uuid;
 
+    use super::profiles::{self, ProfileWrite};
+
+    /// A profile row: gender "f", seeking ["m"], nothing else.
+    pub async fn join_pool(pool: &PgPool, user: Uuid, active: bool) {
+        profiles::upsert(
+            pool,
+            user,
+            &ProfileWrite {
+                gender: "f".into(),
+                seeking_genders: vec!["m".into()],
+                birth_date: None,
+                country: None,
+                region: None,
+                city: None,
+                age_min: None,
+                age_max: None,
+                active,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A mirrored view, exported and recorded now. Returns its id.
+    pub async fn view(
+        pool: &PgPool,
+        user: Uuid,
+        category: &str,
+        statement: &str,
+        level: Option<&str>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO pothos.view_mirror (id, user_id, category, statement, level, engine_updated_at) \
+             VALUES ($1, $2, $3, $4, $5, now())",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(category)
+        .bind(statement)
+        .bind(level)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// A mirrored memory whose metadata is `{"domain": d}`, or NULL without
+    /// one. Returns its id.
+    pub async fn memory(pool: &PgPool, user: Uuid, domain: Option<&str>, content: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO pothos.memory_mirror (id, user_id, content, category, metadata, engine_created_at) \
+             VALUES ($1, $2, $3, 'preference', $4, now())",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(content)
+        .bind(domain.map(|d| serde_json::json!({ "domain": d })))
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    /// The concept decision of a view, by model "test": filed under
+    /// `concepts`, or under none.
+    pub async fn decide(pool: &PgPool, view_id: Uuid, concepts: &[&str]) {
+        sqlx::query("INSERT INTO pothos.view_decisions (view_id, model) VALUES ($1, 'test')")
+            .bind(view_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        for concept in concepts {
+            sqlx::query("INSERT INTO pothos.concepts (label) VALUES ($1) ON CONFLICT DO NOTHING")
+                .bind(concept)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO pothos.view_concepts (view_id, concept) VALUES ($1, $2)")
+                .bind(view_id)
+                .bind(concept)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A `promising` verdict for the pair, both versions now.
+    pub async fn verdict(pool: &PgPool, a: Uuid, b: Uuid) {
+        sqlx::query(
+            "INSERT INTO pothos.pair_verdicts (user_lo, user_hi, lo_version, hi_version, grade, rationale, model) \
+             VALUES (LEAST($1, $2), GREATEST($1, $2), now(), now(), 'promising', 'r', 'm')",
+        )
+        .bind(a)
+        .bind(b)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// How many verdicts name `user`.
+    pub async fn verdicts_naming(pool: &PgPool, user: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pothos.pair_verdicts WHERE user_lo = $1 OR user_hi = $1",
+        )
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use super::testkit;
+
     #[sqlx::test(migrations = "./migrations")]
-    async fn schema_has_the_v04_tables_views_and_foreign_keys(pool: PgPool) {
+    async fn schema_has_the_v08_tables_views_and_foreign_keys(pool: PgPool) {
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'pothos' ORDER BY tablename",
         )
@@ -63,27 +181,19 @@ mod tests {
         assert_eq!(
             tables,
             vec![
-                "autobio_entries",
-                "autobio_fact_sources",
-                "autobio_memory_sources",
-                "autobio_observed_sources",
-                "autobio_state",
                 "concepts",
                 "erasure_cursor",
-                "fact_cursor",
-                "fact_mirror",
-                "insight_mirror",
                 "judge_queue",
                 "match_profiles",
                 "memory_cursor",
                 "memory_mirror",
-                "observed_phrases",
                 "pair_verdicts",
-                "phrase_concepts",
-                "phrase_decisions",
                 "row_deletion_cursor",
                 "row_tombstones",
-                "sync_cursor"
+                "view_concepts",
+                "view_cursor",
+                "view_decisions",
+                "view_mirror"
             ]
         );
 
@@ -93,7 +203,7 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(views, vec!["autobio_versions", "user_concepts"]);
+        assert_eq!(views, vec!["usable_memories"]);
 
         // (child, parent, on delete, on update)
         let fks: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -116,42 +226,26 @@ mod tests {
         assert_eq!(
             fks,
             vec![
-                fk("autobio_entries", "autobio_entries", "n", "a"),
-                fk("autobio_fact_sources", "autobio_entries", "c", "a"),
-                fk("autobio_fact_sources", "fact_mirror", "c", "a"),
-                fk("autobio_memory_sources", "autobio_entries", "c", "a"),
-                fk("autobio_memory_sources", "memory_mirror", "c", "a"),
-                fk("autobio_observed_sources", "autobio_entries", "c", "a"),
-                fk("autobio_observed_sources", "observed_phrases", "c", "a"),
-                fk("phrase_concepts", "concepts", "c", "c"),
-                fk("phrase_concepts", "phrase_decisions", "c", "a"),
+                fk("view_concepts", "concepts", "c", "c"),
+                fk("view_concepts", "view_decisions", "c", "a"),
+                fk("view_decisions", "view_mirror", "c", "a"),
             ]
         );
 
-        // Every FK column is indexed (alone or as an index's first column).
-        for (table, column) in [
-            ("autobio_entries", "supersedes"),
-            ("autobio_fact_sources", "fact_id"),
-            ("autobio_memory_sources", "memory_id"),
-            ("autobio_observed_sources", "observed_id"),
-            ("phrase_concepts", "concept"),
-        ] {
-            let n: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_index i \
-                 JOIN pg_class t ON t.oid = i.indrelid \
-                 JOIN pg_namespace n ON n.oid = t.relnamespace \
-                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0] \
-                 WHERE n.nspname = 'pothos' AND t.relname = $1 AND a.attname = $2",
-            )
-            .bind(table)
-            .bind(column)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert!(n >= 1, "{table}.{column} has no leading index");
-        }
+        // The FK column that no primary key leads with has its own index.
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_index i \
+             JOIN pg_class t ON t.oid = i.indrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0] \
+             WHERE n.nspname = 'pothos' AND t.relname = 'view_concepts' AND a.attname = 'concept'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(n >= 1, "view_concepts.concept has no leading index");
 
-        for cursor in ["sync_cursor", "memory_cursor"] {
+        for cursor in ["memory_cursor", "view_cursor"] {
             let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM pothos.{cursor}"))
                 .fetch_one(&pool)
                 .await
@@ -161,250 +255,167 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn migration_0003_numbers_the_ledger_and_resets_the_insights_cursor(pool: PgPool) {
-        for sql in [
-            include_str!("../../migrations/0001_init.sql"),
-            include_str!("../../migrations/0002_phrase_ledger_and_concepts.sql"),
-        ] {
-            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
-        }
-        let a = Uuid::new_v4();
-        let t: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 10, 13, 12, 0, 0).unwrap();
-        sqlx::query(
-            "INSERT INTO pothos.observed_phrases (user_id, dimension, phrase, first_seen_at, last_seen_at) \
-             VALUES ($1, 'interests', 'jazz', $2, $2), ($1, 'interests', 'tea', $2, $2)",
-        )
-        .bind(a)
-        .bind(t)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("UPDATE pothos.sync_cursor SET last_updated_at = $1, last_user_id = $2")
-            .bind(t)
-            .bind(a)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        sqlx::raw_sql(include_str!("../../migrations/0003_autobio_and_judge.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        let ids: Vec<(i64, DateTime<Utc>)> =
-            sqlx::query_as("SELECT id, recorded_at FROM pothos.observed_phrases ORDER BY id")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(ids.len(), 2);
-        assert_ne!(ids[0].0, ids[1].0, "every ledger row gets its own id");
-        let cursor: (Option<DateTime<Utc>>, Option<Uuid>) =
-            sqlx::query_as("SELECT last_updated_at, last_user_id FROM pothos.sync_cursor")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(cursor, (None, None), "the next sweep re-walks the export");
-
-        let accepted = sqlx::query(
-            "INSERT INTO pothos.observed_phrases (user_id, dimension, phrase, first_seen_at, last_seen_at) \
-             VALUES ($1, 'love_values', 'x', $2, $2)",
-        )
-        .bind(a)
-        .bind(t)
-        .execute(&pool)
-        .await;
-        assert!(accepted.is_ok(), "text columns are ledger dimensions");
-        let rejected = sqlx::query(
-            "INSERT INTO pothos.observed_phrases (user_id, dimension, phrase, first_seen_at, last_seen_at) \
-             VALUES ($1, 'preferred_gender', 'm', $2, $2)",
-        )
-        .bind(a)
-        .bind(t)
-        .execute(&pool)
-        .await;
-        assert!(
-            rejected.is_err(),
-            "preferred_gender is not a ledger dimension"
-        );
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn migration_0004_moves_the_age_window_and_keeps_v03_data(pool: PgPool) {
+    async fn migration_0007_drops_the_retired_data_and_keeps_profiles_and_memories(pool: PgPool) {
         for sql in [
             include_str!("../../migrations/0001_init.sql"),
             include_str!("../../migrations/0002_phrase_ledger_and_concepts.sql"),
             include_str!("../../migrations/0003_autobio_and_judge.sql"),
+            include_str!("../../migrations/0004_facts_erasures_age.sql"),
+            include_str!("../../migrations/0005_row_deletions.sql"),
+            include_str!("../../migrations/0006_autobio_batches.sql"),
         ] {
             sqlx::raw_sql(sql).execute(&pool).await.unwrap();
         }
-        let a = Uuid::new_v4();
-        let t: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 10, 13, 12, 0, 0).unwrap();
-        // 0003-era data: an insights row with an LLM-guessed age window, a
-        // ledger row, an entry citing it, and a profile.
-        sqlx::query(
-            "INSERT INTO pothos.insight_mirror (user_id, age_min, age_max, engine_updated_at) \
-             VALUES ($1, 25, 35, $2)",
-        )
-        .bind(a)
-        .bind(t)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
+        let (a, b) = (Uuid::nil(), Uuid::max());
+        let (memory, fact) = (Uuid::new_v4(), Uuid::new_v4());
+        for sql in [
+            "INSERT INTO pothos.match_profiles (user_id, gender, seeking_genders, country, age_min) \
+             VALUES ($1, 'f', '{m}', 'SG', 25)",
+            "INSERT INTO pothos.memory_mirror (id, user_id, content, category, metadata, engine_created_at) \
+             VALUES ($3, $1, 'likes jazz', 'preference', '{\"domain\":\"hobby\"}', now())",
+            "INSERT INTO pothos.insight_mirror (user_id, engine_updated_at) VALUES ($1, now())",
             "INSERT INTO pothos.observed_phrases (user_id, dimension, phrase, first_seen_at, last_seen_at) \
-             VALUES ($1, 'love_values', 'slow to warm up', $2, $2)",
-        )
-        .bind(a)
-        .bind(t)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let o: i64 =
-            sqlx::query_scalar("SELECT id FROM pothos.observed_phrases WHERE user_id = $1")
-                .bind(a)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        let e: i64 = sqlx::query_scalar(
+             VALUES ($1, 'interests', 'weekend jazz bars', now(), now())",
+            "INSERT INTO pothos.concepts (label) VALUES ('jazz')",
+            "INSERT INTO pothos.phrase_decisions (dimension, phrase, model) \
+             VALUES ('interests', 'weekend jazz bars', 'm')",
+            "INSERT INTO pothos.phrase_concepts (dimension, phrase, concept) \
+             VALUES ('interests', 'weekend jazz bars', 'jazz')",
+            "INSERT INTO pothos.fact_mirror \
+                (id, user_id, content, category, domain, evidence_type, temporality, \
+                 persistence, confidence, occurrences, session_count, recurrence, \
+                 first_seen_at, last_seen_at) \
+             VALUES ($4, $1, 'likes jazz', 'fact', 'hobby', 'explicit_statement', 'current', \
+                     'stable', 'high', 1, 1, 'once', now(), now())",
             "INSERT INTO pothos.autobio_entries (user_id, section, status, statement) \
-             VALUES ($1, 'love', 'current', 'Slow to warm up') RETURNING id",
-        )
-        .bind(a)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO pothos.autobio_observed_sources VALUES ($1, $2)")
-            .bind(e)
-            .bind(o)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO pothos.match_profiles (user_id, gender, seeking_genders) \
-             VALUES ($1, 'f', '{m}')",
-        )
-        .bind(a)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::raw_sql(include_str!("../../migrations/0004_facts_erasures_age.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        // The age window moved home: the columns are gone here …
-        let cols: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name::text FROM information_schema.columns \
-             WHERE table_schema = 'pothos' AND table_name = 'insight_mirror' ORDER BY column_name",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(cols, vec!["engine_updated_at", "synced_at", "user_id"]);
-        // … and nullable on the populated profile there.
-        let ages: (Option<i32>, Option<i32>) =
-            sqlx::query_as("SELECT age_min, age_max FROM pothos.match_profiles WHERE user_id = $1")
+             VALUES ($1, 'life', 'current', 'Likes jazz.')",
+            "INSERT INTO pothos.pair_verdicts (user_lo, user_hi, lo_version, hi_version, grade, rationale, model) \
+             VALUES ($1, $2, now(), now(), 'promising', 'r', 'm')",
+            "INSERT INTO pothos.judge_queue (user_lo, user_hi) VALUES ($1, $2)",
+            "INSERT INTO pothos.row_tombstones (kind, id, deleted_at) \
+             VALUES ('fact', $4, now()), ('memory', $3, now())",
+        ] {
+            sqlx::query(sql)
                 .bind(a)
-                .fetch_one(&pool)
+                .bind(b)
+                .bind(memory)
+                .bind(fact)
+                .execute(&pool)
                 .await
                 .unwrap();
-        assert_eq!(ages, (None, None));
+        }
+        let kept = |pool: PgPool| async move {
+            let profiles: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT to_jsonb(p) FROM pothos.match_profiles p")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let memories: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT to_jsonb(m) FROM pothos.memory_mirror m")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            (profiles, memories)
+        };
+        let before = kept(pool.clone()).await;
+        assert_eq!((before.0.len(), before.1.len()), (1, 1));
 
-        // 0003-era rows survive untouched.
-        let seen: DateTime<Utc> = sqlx::query_scalar(
-            "SELECT engine_updated_at FROM pothos.insight_mirror WHERE user_id = $1",
-        )
-        .bind(a)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(seen, t);
-        let phrase: String =
-            sqlx::query_scalar("SELECT phrase FROM pothos.observed_phrases WHERE id = $1")
-                .bind(o)
+        sqlx::raw_sql(include_str!("../../migrations/0007_views.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(kept(pool.clone()).await, before);
+        for table in ["concepts", "pair_verdicts", "judge_queue"] {
+            let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM pothos.{table}"))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(phrase, "slow to warm up");
-        let linked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pothos.autobio_observed_sources WHERE entry_id = $1 AND observed_id = $2",
-        )
-        .bind(e)
-        .bind(o)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(linked, 1, "the entry keeps its o: source");
+            assert_eq!(rows, 0, "{table}");
+        }
+        let tombstones: Vec<(String, Uuid)> =
+            sqlx::query_as("SELECT kind, id FROM pothos.row_tombstones")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tombstones, vec![("memory".to_string(), memory)]);
+        for table in [
+            "autobio_entries",
+            "insight_mirror",
+            "fact_mirror",
+            "observed_phrases",
+        ] {
+            let gone: bool =
+                sqlx::query_scalar(&format!("SELECT to_regclass('pothos.{table}') IS NULL"))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(gone, "{table}");
+        }
     }
 
-    #[sqlx::test(migrations = false)]
-    async fn migration_0002_moves_mirror_arrays_into_the_ledger(pool: PgPool) {
-        sqlx::raw_sql(include_str!("../../migrations/0001_init.sql"))
+    #[sqlx::test(migrations = "./migrations")]
+    async fn usable_memories_maps_each_stored_label(pool: PgPool) {
+        let u = Uuid::new_v4();
+        let used = [
+            ("romance", "romance"),
+            ("limit", "limit"),
+            ("other", "other"),
+            ("everyday", "everyday"),
+            ("lifestyle", "everyday"),
+            ("hobby", "everyday"),
+            ("communication", "everyday"),
+            ("technology", "everyday"),
+            (" Hobby ", "everyday"),
+        ];
+        for (label, domain) in used {
+            let id = testkit::memory(&pool, u, Some(label), "c").await;
+            let got: Option<String> =
+                sqlx::query_scalar("SELECT domain FROM pothos.usable_memories WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(got.as_deref(), Some(domain), "{label:?}");
+        }
+
+        for label in [
+            "career",
+            "health",
+            "mental_health",
+            "family",
+            "kink",
+            "sexuality",
+            "politics",
+            "circumstance",
+            "weather",
+        ] {
+            testkit::memory(&pool, u, Some(label), "c").await;
+        }
+        testkit::memory(&pool, u, None, "c").await;
+        for metadata in [
+            serde_json::json!({ "evidence_type": "explicit_statement" }),
+            serde_json::json!({ "domain": 7 }),
+        ] {
+            sqlx::query(
+                "INSERT INTO pothos.memory_mirror (id, user_id, content, category, metadata, engine_created_at) \
+                 VALUES ($1, $2, 'c', 'preference', $3, now())",
+            )
+            .bind(Uuid::new_v4())
+            .bind(u)
+            .bind(metadata)
             .execute(&pool)
             .await
             .unwrap();
-        let a = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO pothos.insight_mirror \
-                (user_id, interests, personality_traits, deal_breakers, age_min, engine_updated_at) \
-             VALUES ($1, '{jazz,tea}', '{calm}', '{smoking}', 25, '2026-10-13T12:00:00Z')",
-        )
-        .bind(a)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::raw_sql(include_str!(
-            "../../migrations/0002_phrase_ledger_and_concepts.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let t: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 10, 13, 12, 0, 0).unwrap();
-        let rows: Vec<(String, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT dimension, phrase, first_seen_at, last_seen_at \
-             FROM pothos.observed_phrases WHERE user_id = $1 ORDER BY dimension, phrase",
-        )
-        .bind(a)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        let r = |d: &str, p: &str| (d.to_string(), p.to_string(), t, t);
-        assert_eq!(
-            rows,
-            vec![
-                r("deal_breakers", "smoking"),
-                r("interests", "jazz"),
-                r("interests", "tea"),
-                r("personality_traits", "calm")
-            ]
-        );
-
-        let cols: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name::text FROM information_schema.columns \
-             WHERE table_schema = 'pothos' AND table_name = 'insight_mirror' ORDER BY column_name",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            cols,
-            vec![
-                "age_max",
-                "age_min",
-                "engine_updated_at",
-                "synced_at",
-                "user_id"
-            ]
-        );
-        let age: Option<i32> =
-            sqlx::query_scalar("SELECT age_min FROM pothos.insight_mirror WHERE user_id = $1")
-                .bind(a)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(age, Some(25), "scalars survive the migration");
+        }
+        let mirrored: i64 = sqlx::query_scalar("SELECT count(*) FROM pothos.memory_mirror")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let usable: i64 = sqlx::query_scalar("SELECT count(*) FROM pothos.usable_memories")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((mirrored, usable), (21, used.len() as i64));
     }
 }

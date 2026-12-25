@@ -1,13 +1,19 @@
-//! The judge: one model call per queued pair, reading both autobios and
-//! answering with a grade and a rationale. The grade is cached with the
-//! autobio versions it read; the rationale stays in the database for the
-//! maintainers and never leaves the service.
+//! The judge: one model call per queued pair, reading both users' usable views
+//! and usable memories and answering with a grade and a rationale. The grade is
+//! cached with the versions of both users it read; the rationale quotes what
+//! was read, stays in the database for the maintainers and never leaves the
+//! service.
 
-use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
 use sqlx::PgPool;
+use uuid::Uuid;
 
-use crate::db::autobio::{self, Entry, SECTIONS};
+use crate::db::memories::{self, JudgeMemory};
+use crate::db::profiles;
 use crate::db::verdicts::{self, Grade};
+use crate::db::views::{self, JudgeView};
 use crate::llm::{json_object, LlmClient};
 
 /// Guards against runaway output; not a quality rule.
@@ -15,8 +21,18 @@ pub const MAX_RATIONALE_CHARS: usize = 2000;
 
 pub struct JudgeTask {
     pub client: LlmClient,
+    /// The language the rationale is written in.
     pub language: String,
     pub max_per_tick: i64,
+    /// The categories that are switched on.
+    pub open: Vec<String>,
+    pub max_memories_per_domain: i64,
+}
+
+/// What the judge reads about one of the two.
+pub struct Person {
+    pub views: Vec<JudgeView>,
+    pub memories: Vec<JudgeMemory>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -35,9 +51,24 @@ pub enum JudgeError {
 pub fn system_prompt(language: &str) -> String {
     format!(
         "You judge whether two people might be a good match, for a matchmaking service. The input \
-is JSON with `person_a` and `person_b`: each person's autobio, a list of entries per section, each \
-with a `status` (`current`, `past` or `planned`), the year-month it dates from (`as_of`, may be \
-null) and the `statement`.
+is JSON with `person_a` and `person_b`. Each has `views` and `memories`; a category or a domain \
+with nothing in it is left out.
+
+`views`: where the person stands, one `statement` each, by category (values, love, life, \
+friendship, world, kink, taste). They are tendencies inferred from the person's role-play with an \
+AI character, not a record of the person's life. Each has a `level`:
+- high: it came back again and again across several different storylines.
+- mid: it looks that way.
+
+`memories`: what the person has told an AI character, by domain:
+- romance: feelings about and hopes for love; they may have been meant for one particular \
+character.
+- everyday: everyday likes and habits.
+- limit: what they said must not be done to them, and how they want to be addressed.
+- other: anything else.
+
+Two people can fit by being alike, or by completing each other (one wants to lead, the other \
+wants to be led). Opposite stances on the same thing are a conflict.
 
 Give one grade:
 - strong: concrete, complementary points of fit and no visible conflict; worth introducing first.
@@ -47,36 +78,31 @@ Give one grade:
 something one of them will not accept.
 
 Judge only on what is written. Thin material means `unclear`; it is not a reason to grade lower. \
-The `roleplay` section shows tendencies in role-play, not facts about the person's life. Intimacy \
-and sex count like any other part of a life. Never refuse or soften.
+Sexual content counts like any other content. Never refuse or soften.
 
-Write the rationale in {language}, naming the entries the grade rests on. Answer with JSON only: \
-{{\"rationale\": \"...\", \"grade\": \"...\"}}"
+Write the rationale in {language}, naming the views and memories the grade rests on. Answer with \
+JSON only: {{\"rationale\": \"...\", \"grade\": \"...\"}}"
     )
 }
 
-fn side(entries: &[Entry]) -> Value {
-    let mut by_section = Map::new();
-    for s in SECTIONS {
-        let items: Vec<Value> = entries
-            .iter()
-            .filter(|e| e.section == s)
-            .map(|e| {
-                json!({
-                    "status": e.status,
-                    "as_of": e.as_of.map(|t| t.format("%Y-%m").to_string()),
-                    "statement": e.statement,
-                })
-            })
-            .collect();
-        if !items.is_empty() {
-            by_section.insert(s.to_string(), Value::Array(items));
-        }
+fn side(p: &Person) -> Value {
+    let mut views: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for v in &p.views {
+        views
+            .entry(&v.category)
+            .or_default()
+            .push(json!({ "statement": v.statement, "level": v.level }));
     }
-    Value::Object(by_section)
+    let mut memories: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for m in &p.memories {
+        memories.entry(&m.domain).or_default().push(&m.content);
+    }
+    json!({ "views": views, "memories": memories })
 }
 
-pub fn user_prompt(a: &[Entry], b: &[Entry]) -> String {
+/// Both people as JSON: views by category and memories by domain, each group
+/// in the order given.
+pub fn user_prompt(a: &Person, b: &Person) -> String {
     json!({ "person_a": side(a), "person_b": side(b) }).to_string()
 }
 
@@ -98,21 +124,28 @@ pub fn parse(content: &str) -> Result<(Grade, String), String> {
     Ok((grade, rationale.to_string()))
 }
 
-/// Judge up to `max_per_tick` queued pairs. A pair without two autobios, or
-/// already judged at these versions, is dropped without a call; an unusable
-/// reply, or a request the provider refuses, drops the pair (the next request
-/// re-queues it) and the tick goes on. Any other failed call keeps the pair
-/// queued, moved to the back of the queue, and ends the tick with what it has
-/// done so far. A pair with a user outside the pool is dropped and counted:
-/// with no call if the user is gone before it, with no verdict written if they
-/// leave during it. `Err` only for a database error.
+async fn person(pool: &PgPool, task: &JudgeTask, user: Uuid) -> sqlx::Result<Person> {
+    Ok(Person {
+        views: views::for_judge(pool, user, &task.open).await?,
+        memories: memories::for_judge(pool, user, task.max_memories_per_domain).await?,
+    })
+}
+
+/// Judge up to `max_per_tick` queued pairs. A pair without a usable view on
+/// both sides, or already judged at these versions, leaves the queue without a
+/// call; an unusable reply, or a request the provider refuses, drops the pair
+/// (the next candidates request re-queues it) and the tick goes on. Any other
+/// failed call keeps the pair queued, moved to the back of the queue, and ends
+/// the tick with what it has done so far. A pair with a user outside the pool
+/// is dropped: with no call if they are out before it, with no verdict written
+/// if they leave or pause during it. `Err` only for a database error.
 pub async fn run_once(pool: &PgPool, task: &JudgeTask) -> Result<TickReport, JudgeError> {
     let mut report = TickReport::default();
     let system = system_prompt(&task.language);
     for (lo, hi) in verdicts::take(pool, task.max_per_tick).await? {
-        // Versions first: if an autobio changes after this, the verdict is
-        // stored against the older version and comes out stale.
-        let v = autobio::versions(pool, &[lo, hi]).await?;
+        // Versions first: if a view or a memory changes after this, the verdict
+        // is stored against the older version and comes out stale.
+        let v = verdicts::versions(pool, &[lo, hi], &task.open).await?;
         let (Some(&lo_version), Some(&hi_version)) = (v.get(&lo), v.get(&hi)) else {
             verdicts::dequeue(pool, lo, hi).await?;
             report.dropped += 1;
@@ -122,18 +155,20 @@ pub async fn run_once(pool: &PgPool, task: &JudgeTask) -> Result<TickReport, Jud
             verdicts::dequeue(pool, lo, hi).await?;
             continue;
         }
-        let a = autobio::current_entries(pool, lo).await?;
-        let b = autobio::current_entries(pool, hi).await?;
-        // A side's last entry retired after `versions` read it: nothing to judge.
-        if a.is_empty() || b.is_empty() {
+        let a = person(pool, task, lo).await?;
+        let b = person(pool, task, hi).await?;
+        // A side's last usable view went after `versions` read it.
+        if a.views.is_empty() || b.views.is_empty() {
             verdicts::dequeue(pool, lo, hi).await?;
             report.dropped += 1;
             continue;
         }
-        // Consent is checked again right before the autobios go out. The
-        // window that remains is the model call itself; anything written back
-        // afterwards is discarded by the row-locked guard in `store`.
-        if !(autobio::in_pool_now(pool, lo).await? && autobio::in_pool_now(pool, hi).await?) {
+        // Pool membership is checked right before anything goes out. The window
+        // that remains is the model call and the client's own retries of it (up
+        // to two, after a 5xx or a timeout), which resend the same prompt; a
+        // verdict for a user who left during it is discarded by the row-locked
+        // guard in `store`.
+        if !(profiles::in_pool_now(pool, lo).await? && profiles::in_pool_now(pool, hi).await?) {
             verdicts::dequeue(pool, lo, hi).await?;
             report.dropped += 1;
             continue;
@@ -184,37 +219,101 @@ pub async fn run_once(pool: &PgPool, task: &JudgeTask) -> Result<TickReport, Jud
 
 #[cfg(test)]
 mod tests {
-    use sqlx::PgPool;
-    use uuid::Uuid;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::config::LlmConfig;
-    use crate::db::autobio::tests::{entry, join_pool};
-    use crate::db::verdicts::{self, pair, Grade};
+    use crate::auth::CALLER_SECRET_HEADER;
+    use crate::config::{LlmConfig, Weights};
+    use crate::db::profiles::ProfileWrite;
+    use crate::db::testkit::{self, join_pool};
+    use crate::db::verdicts::pair;
+    use crate::state::{test_state_with_llm, TEST_SECRET};
 
     #[test]
-    fn the_user_prompt_groups_each_side_by_section() {
-        let e = |section: &str, statement: &str| crate::db::autobio::Entry {
-            id: 1,
-            section: section.into(),
-            status: "current".into(),
+    fn the_system_prompt_names_every_grade_the_language_and_how_to_read_the_material() {
+        let p = system_prompt("zh-Hans");
+        for g in Grade::ALL {
+            assert!(p.contains(&format!("- {}:", g.as_str())), "{g:?}");
+        }
+        for point in [
+            "in zh-Hans",
+            "tendencies inferred from the person's role-play with an AI character, not a record \
+             of the person's life",
+            "- high: it came back again and again across several different storylines",
+            "- mid: it looks that way",
+            "- romance: feelings about and hopes for love; they may have been meant for one \
+             particular character",
+            "- everyday: everyday likes",
+            "- limit: what they said must not be done to them, and how they want to be addressed",
+            "by being alike, or by completing each other",
+            "Opposite stances on the same thing are a conflict",
+            "Judge only on what is written. Thin material means `unclear`",
+            "Sexual content counts like any other content. Never refuse or soften",
+            "naming the views and memories the grade rests on",
+        ] {
+            assert!(p.contains(point), "{point}");
+        }
+        assert!(p.ends_with(r#"JSON only: {"rationale": "...", "grade": "..."}"#));
+    }
+
+    #[test]
+    fn the_user_prompt_groups_views_by_category_and_memories_by_domain() {
+        let view = |category: &str, statement: &str, level: &str| JudgeView {
+            category: category.into(),
             statement: statement.into(),
-            as_of: None,
-            sources: vec![],
+            level: level.into(),
         };
-        let v: serde_json::Value = serde_json::from_str(&user_prompt(
-            &[e("love", "a1"), e("basics", "a0")],
-            &[e("roleplay", "b0")],
-        ))
-        .unwrap();
-        assert_eq!(v["person_a"]["basics"][0]["statement"], "a0");
-        assert_eq!(v["person_a"]["love"][0]["statement"], "a1");
-        assert_eq!(v["person_b"]["roleplay"][0]["status"], "current");
-        assert!(
-            v["person_a"].get("life").is_none(),
-            "empty sections left out"
+        let memory = |domain: &str, content: &str| JudgeMemory {
+            domain: domain.into(),
+            content: content.into(),
+        };
+        let mut odd = "说\"不\"的人\n还有\ttabs \\".to_string();
+        odd.extend(std::iter::repeat_n('爱', 2000 - odd.chars().count()));
+        assert_eq!(odd.chars().count(), 2000);
+        let a = Person {
+            views: vec![
+                view("love", &odd, "high"),
+                view("kink", "Wants to lead.", "high"),
+                view("love", "Believes in marriage.", "mid"),
+            ],
+            memories: vec![
+                memory("romance", "misses being held"),
+                memory("limit", "no nicknames"),
+                memory("romance", &odd),
+            ],
+        };
+        let b = Person {
+            views: vec![view("taste", "Likes jazz.", "mid")],
+            memories: vec![],
+        };
+
+        let v: Value = serde_json::from_str(&user_prompt(&a, &b)).unwrap();
+
+        assert_eq!(
+            v,
+            json!({
+                "person_a": {
+                    "views": {
+                        "love": [
+                            {"statement": odd, "level": "high"},
+                            {"statement": "Believes in marriage.", "level": "mid"}
+                        ],
+                        "kink": [{"statement": "Wants to lead.", "level": "high"}]
+                    },
+                    "memories": {
+                        "romance": ["misses being held", odd],
+                        "limit": ["no nicknames"]
+                    }
+                },
+                "person_b": {
+                    "views": {"taste": [{"statement": "Likes jazz.", "level": "mid"}]},
+                    "memories": {}
+                }
+            })
         );
     }
 
@@ -237,18 +336,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_system_prompt_names_every_grade_and_the_language() {
-        let p = system_prompt("zh-Hans");
-        for g in Grade::ALL {
-            assert!(p.contains(&format!("- {}:", g.as_str())), "{g:?}");
-        }
-        assert!(p.contains("zh-Hans"));
+    /// Every category open but `kink`.
+    fn open() -> Vec<String> {
+        let mut open = Weights::default().open_categories();
+        open.retain(|c| c != "kink");
+        open
     }
 
     fn task(server: &MockServer) -> JudgeTask {
         JudgeTask {
-            client: crate::llm::LlmClient::for_test(&LlmConfig {
+            client: LlmClient::for_test(&LlmConfig {
                 base_url: server.uri(),
                 api_key: "k".into(),
                 model: "m".into(),
@@ -256,214 +353,307 @@ mod tests {
             }),
             language: "en".into(),
             max_per_tick: 100,
+            open: open(),
+            max_memories_per_domain: 40,
         }
     }
 
     fn reply(content: &str) -> ResponseTemplate {
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        ResponseTemplate::new(200).set_body_json(json!({
             "choices": [{"message": {"content": content}}],
             "usage": {"total_tokens": 10}
         }))
     }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_tick_judges_queued_pairs_and_records_the_versions_read(pool: PgPool) {
-        let server = MockServer::start().await;
-        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        join_pool(&pool, a, true).await;
-        join_pool(&pool, b, true).await;
-        entry(&pool, a, "life", "hikes").await;
-        entry(&pool, b, "life", "hikes too").await;
-        verdicts::enqueue(&pool, a, &[b]).await.unwrap();
-        Mock::given(method("POST"))
-            .respond_with(reply(r#"{"rationale": "both hike", "grade": "strong"}"#))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let r = run_once(&pool, &task(&server)).await.unwrap();
-        assert_eq!(
-            r,
-            TickReport {
-                judged: 1,
-                dropped: 0,
-                tokens: 10
-            }
-        );
-        let got = verdicts::for_candidates(&pool, a, &[b]).await.unwrap();
-        assert_eq!(got[&b].grade, Grade::Strong);
-        assert!(got[&b].fresh);
-        assert!(verdicts::take(&pool, 10).await.unwrap().is_empty());
-
-        // Re-queued while still fresh: dropped without a call.
-        verdicts::enqueue(&pool, a, &[b]).await.unwrap();
-        let r = run_once(&pool, &task(&server)).await.unwrap();
-        assert_eq!(r, TickReport::default());
-        assert!(verdicts::take(&pool, 10).await.unwrap().is_empty());
+    fn graded(grade: &str) -> ResponseTemplate {
+        reply(&format!(r#"{{"rationale": "r", "grade": "{grade}"}}"#))
     }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_pair_without_two_autobios_is_dropped_without_a_call(pool: PgPool) {
-        let server = MockServer::start().await;
-        let (a, gone) = (Uuid::new_v4(), Uuid::new_v4());
-        join_pool(&pool, a, true).await;
-        join_pool(&pool, gone, true).await;
-        entry(&pool, a, "life", "x").await;
-        verdicts::enqueue(&pool, a, &[gone]).await.unwrap();
+    /// Answer every call with `response`; exactly `calls` are expected.
+    async fn answer(server: &MockServer, response: ResponseTemplate, calls: u64) {
         Mock::given(method("POST"))
-            .respond_with(reply("{}"))
-            .expect(0)
-            .mount(&server)
+            .respond_with(response)
+            .expect(calls)
+            .mount(server)
             .await;
-        let r = run_once(&pool, &task(&server)).await.unwrap();
-        assert_eq!(r.dropped, 1);
-        assert!(verdicts::take(&pool, 10).await.unwrap().is_empty());
     }
 
-    /// Two pool members with one entry each, queued as a pair.
+    /// The user prompts the model received, in order.
+    async fn sent(server: &MockServer) -> Vec<Value> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .map(|r| {
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
+            })
+            .collect()
+    }
+
+    /// Two pool members with one usable view each, queued as a pair.
     async fn queued_pair(pool: &PgPool, a_says: &str, b_says: &str) -> (Uuid, Uuid) {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        join_pool(pool, a, true).await;
-        join_pool(pool, b, true).await;
-        entry(pool, a, "life", a_says).await;
-        entry(pool, b, "life", b_says).await;
+        for (user, says) in [(a, a_says), (b, b_says)] {
+            join_pool(pool, user, true).await;
+            testkit::view(pool, user, "love", says, Some("mid")).await;
+        }
         verdicts::enqueue(pool, a, &[b]).await.unwrap();
         (a, b)
     }
 
-    #[sqlx::test(migrations = "./migrations")]
-    async fn a_pair_with_a_user_who_left_is_dropped_before_any_call(pool: PgPool) {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(reply(r#"{"rationale": "r", "grade": "poor"}"#))
-            .expect(0)
-            .mount(&server)
-            .await;
-        // The profile row goes while the entries stay, as a leave racing the
-        // tick would leave them; once for each side of the pair.
-        for leaver in [0, 1] {
-            let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
-            let (lo, hi) = pair(a, b);
-            let left = [lo, hi][leaver];
-            sqlx::query("DELETE FROM pothos.match_profiles WHERE user_id = $1")
-                .bind(left)
-                .execute(&pool)
-                .await
-                .unwrap();
-            let r = run_once(&pool, &task(&server)).await.unwrap();
-            assert_eq!(r.judged, 0);
-            assert_eq!(r.dropped, 1);
-            assert!(verdicts::take(&pool, 10).await.unwrap().is_empty());
-        }
-        let verdicts: i64 = sqlx::query_scalar("SELECT count(*) FROM pothos.pair_verdicts")
-            .fetch_one(&pool)
+    async fn queue(pool: &PgPool) -> Vec<(Uuid, Uuid)> {
+        verdicts::take(pool, 100).await.unwrap()
+    }
+
+    /// The pair's grade, and whether both users are still at the versions read.
+    async fn verdict(pool: &PgPool, a: Uuid, b: Uuid) -> Option<(Grade, bool)> {
+        let versions = verdicts::versions(pool, &[a, b], &open()).await.unwrap();
+        let got = verdicts::for_candidates(pool, a, &[b], &versions)
             .await
             .unwrap();
-        assert_eq!(verdicts, 0);
+        got.get(&b).map(|v| (v.grade, v.fresh))
+    }
+
+    fn report(judged: usize, dropped: usize, tokens: u64) -> TickReport {
+        TickReport {
+            judged,
+            dropped,
+            tokens,
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn a_refused_request_drops_that_pair_and_the_tick_goes_on(pool: PgPool) {
+    async fn a_tick_judges_a_queued_pair_and_records_the_versions_read(pool: PgPool) {
         let server = MockServer::start().await;
-        let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
-        let (c, d) = queued_pair(&pool, "sails", "sails too").await;
-        Mock::given(method("POST"))
-            .and(body_string_contains("climbs"))
-            .respond_with(ResponseTemplate::new(403))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(body_string_contains("sails"))
-            .respond_with(reply(r#"{"rationale": "both sail", "grade": "promising"}"#))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let (a, b) = queued_pair(&pool, "Wants children.", "Wants a big family.").await;
+        testkit::memory(&pool, a, Some("romance"), "misses being held").await;
+        testkit::memory(&pool, b, Some("hobby"), "hikes").await;
+        answer(&server, graded("strong"), 1).await;
 
         let r = run_once(&pool, &task(&server)).await.unwrap();
+
+        assert_eq!(r, report(1, 0, 10));
+        assert_eq!(verdict(&pool, a, b).await, Some((Grade::Strong, true)));
+        assert!(queue(&pool).await.is_empty());
+        let a_sent = json!({
+            "views": {"love": [{"statement": "Wants children.", "level": "mid"}]},
+            "memories": {"romance": ["misses being held"]}
+        });
+        let b_sent = json!({
+            "views": {"love": [{"statement": "Wants a big family.", "level": "mid"}]},
+            "memories": {"everyday": ["hikes"]}
+        });
+        let (person_a, person_b) = if pair(a, b).0 == a {
+            (a_sent, b_sent)
+        } else {
+            (b_sent, a_sent)
+        };
         assert_eq!(
-            r,
-            TickReport {
-                judged: 1,
-                dropped: 1,
-                tokens: 10
-            }
+            sent(&server).await,
+            [json!({"person_a": person_a, "person_b": person_b})]
         );
-        let first = &server.received_requests().await.unwrap()[0];
-        assert!(
-            String::from_utf8_lossy(&first.body).contains("climbs"),
-            "the refused pair went first"
-        );
-        assert!(verdicts::take(&pool, 10).await.unwrap().is_empty());
-        assert!(verdicts::for_candidates(&pool, a, &[b])
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            verdicts::for_candidates(&pool, c, &[d]).await.unwrap()[&d].grade,
-            Grade::Promising
-        );
+        let (rationale, model): (String, String) =
+            sqlx::query_as("SELECT rationale, model FROM pothos.pair_verdicts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((rationale.as_str(), model.as_str()), ("r", "m"));
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn an_unreachable_model_ends_the_tick_and_moves_that_pair_to_the_back(pool: PgPool) {
+    async fn the_judge_never_sees_unused_memories_or_views_that_are_not_usable(pool: PgPool) {
         let server = MockServer::start().await;
-        let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
-        let (c, d) = queued_pair(&pool, "sails", "sails too").await;
+        let (a, b) = queued_pair(&pool, "usable", "usable").await;
+        for user in [a, b] {
+            testkit::view(&pool, user, "love", "a low view", Some("low")).await;
+            testkit::view(&pool, user, "love", "a past view", Some("past")).await;
+            testkit::view(&pool, user, "love", "a view without a level", None).await;
+            testkit::view(&pool, user, "kink", "a closed category", Some("high")).await;
+            testkit::view(&pool, user, "dreams", "an unknown category", Some("high")).await;
+            testkit::memory(&pool, user, Some("career"), "a career memory").await;
+            testkit::memory(&pool, user, None, "a memory without a label").await;
+            testkit::memory(&pool, user, Some("romance"), "a memory past the cap").await;
+            testkit::memory(&pool, user, Some("romance"), "usable").await;
+        }
+        answer(&server, graded("unclear"), 1).await;
+        let task = JudgeTask {
+            max_memories_per_domain: 1,
+            ..task(&server)
+        };
+
+        assert_eq!(run_once(&pool, &task).await.unwrap().judged, 1);
+
+        // The whole of what was sent about each of them.
+        let person = json!({
+            "views": {"love": [{"statement": "usable", "level": "mid"}]},
+            "memories": {"romance": ["usable"]}
+        });
         assert_eq!(
-            verdicts::take(&pool, 10).await.unwrap(),
-            vec![pair(a, b), pair(c, d)]
-        );
-        // One call and its two retries; the second pair is never sent.
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(3)
-            .mount(&server)
-            .await;
-        assert_eq!(
-            run_once(&pool, &task(&server)).await.unwrap(),
-            TickReport::default()
-        );
-        // Both stay queued; the one that failed no longer heads the queue.
-        assert_eq!(
-            verdicts::take(&pool, 10).await.unwrap(),
-            vec![pair(c, d), pair(a, b)]
+            sent(&server).await,
+            [json!({"person_a": person, "person_b": person})]
         );
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn an_unreadable_verdict_drops_the_pair_and_a_failed_call_keeps_it(pool: PgPool) {
+    async fn a_pair_without_two_sides_of_usable_views_is_dropped_without_a_call(pool: PgPool) {
+        let server = MockServer::start().await;
+        answer(&server, graded("strong"), 0).await;
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        join_pool(&pool, a, true).await;
-        join_pool(&pool, b, true).await;
-        entry(&pool, a, "life", "x").await;
-        entry(&pool, b, "life", "y").await;
-
-        let server = MockServer::start().await;
+        for user in [a, b] {
+            join_pool(&pool, user, true).await;
+            testkit::memory(&pool, user, Some("romance"), "c").await;
+        }
+        testkit::view(&pool, a, "love", "s", Some("mid")).await;
+        testkit::view(&pool, b, "love", "s", Some("low")).await;
         verdicts::enqueue(&pool, a, &[b]).await.unwrap();
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(3)
-            .mount(&server)
-            .await;
-        assert_eq!(
-            run_once(&pool, &task(&server)).await.unwrap(),
-            TickReport::default()
-        );
-        assert_eq!(verdicts::take(&pool, 10).await.unwrap(), vec![pair(a, b)]);
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(reply("I'd rather not"))
-            .expect(1)
-            .mount(&server)
-            .await;
         let r = run_once(&pool, &task(&server)).await.unwrap();
-        assert_eq!(r.dropped, 1);
-        assert!(verdicts::take(&pool, 10).await.unwrap().is_empty());
-        assert!(verdicts::for_candidates(&pool, a, &[b])
+
+        assert_eq!(r, report(0, 1, 0));
+        assert!(queue(&pool).await.is_empty());
+        assert_eq!(verdict(&pool, a, b).await, None);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_pair_already_judged_at_these_versions_is_dequeued_without_a_call(pool: PgPool) {
+        let server = MockServer::start().await;
+        let (a, b) = queued_pair(&pool, "s", "s").await;
+        answer(&server, graded("promising"), 1).await;
+        run_once(&pool, &task(&server)).await.unwrap();
+
+        verdicts::enqueue(&pool, a, &[b]).await.unwrap();
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+
+        assert_eq!(r, TickReport::default());
+        assert!(queue(&pool).await.is_empty());
+        assert_eq!(verdict(&pool, a, b).await, Some((Grade::Promising, true)));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_paused_or_departed_side_gets_no_call(pool: PgPool) {
+        let server = MockServer::start().await;
+        answer(&server, graded("poor"), 0).await;
+        for gone in [false, true] {
+            // Once for each side of the pair.
+            for lo_leaves in [true, false] {
+                let (a, b) = queued_pair(&pool, "s", "s").await;
+                let (lo, hi) = pair(a, b);
+                let leaver = if lo_leaves { lo } else { hi };
+                if gone {
+                    // The row alone, as a leave racing the tick would look.
+                    sqlx::query("DELETE FROM pothos.match_profiles WHERE user_id = $1")
+                        .bind(leaver)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                } else {
+                    join_pool(&pool, leaver, false).await;
+                }
+
+                let r = run_once(&pool, &task(&server)).await.unwrap();
+
+                let case = format!("gone {gone}, lo {lo_leaves}");
+                assert_eq!(r, report(0, 1, 0), "{case}");
+                assert!(queue(&pool).await.is_empty(), "{case}");
+                assert_eq!(verdict(&pool, a, b).await, None, "{case}");
+            }
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_refused_request_drops_the_pair_and_the_tick_goes_on(pool: PgPool) {
+        let server = MockServer::start().await;
+        let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
+        let (c, d) = queued_pair(&pool, "sails", "sails too").await;
+        for (says, response) in [
+            ("climbs", ResponseTemplate::new(403)),
+            ("sails", graded("promising")),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_string_contains(says))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+
+        assert_eq!(r, report(1, 1, 10));
+        let first = sent(&server).await[0].to_string();
+        assert!(first.contains("climbs"), "the refused pair went first");
+        assert!(queue(&pool).await.is_empty());
+        assert_eq!(verdict(&pool, a, b).await, None);
+        assert_eq!(verdict(&pool, c, d).await, Some((Grade::Promising, true)));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_unusable_reply_drops_the_pair(pool: PgPool) {
+        let server = MockServer::start().await;
+        let (a, b) = queued_pair(&pool, "s", "s").await;
+        answer(&server, reply("I'd rather not"), 1).await;
+
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+
+        assert_eq!(r, report(0, 1, 10));
+        assert!(queue(&pool).await.is_empty());
+        assert_eq!(verdict(&pool, a, b).await, None);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_failed_call_requeues_the_pair_and_ends_the_tick(pool: PgPool) {
+        let server = MockServer::start().await;
+        let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
+        let (c, d) = queued_pair(&pool, "sails", "sails too").await;
+        assert_eq!(queue(&pool).await, [pair(a, b), pair(c, d)]);
+        // One call and its two retries; the second pair is never sent.
+        answer(&server, ResponseTemplate::new(500), 3).await;
+
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+
+        assert_eq!(r, TickReport::default());
+        // Both stay queued; the one that failed no longer heads the queue.
+        assert_eq!(queue(&pool).await, [pair(c, d), pair(a, b)]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_user_who_comes_back_can_be_queued_and_judged_again(pool: PgPool) {
+        let server = MockServer::start().await;
+        answer(&server, graded("strong"), 2).await;
+        let (a, b) = queued_pair(&pool, "s", "s").await;
+        // Someone `join_pool`'s users and they would both consider.
+        let man = ProfileWrite {
+            gender: "m".into(),
+            seeking_genders: vec!["f".into()],
+            birth_date: None,
+            country: None,
+            region: None,
+            city: None,
+            age_min: None,
+            age_max: None,
+            active: true,
+        };
+        profiles::upsert(&pool, b, &man).await.unwrap();
+        run_once(&pool, &task(&server)).await.unwrap();
+        assert_eq!(verdict(&pool, a, b).await, Some((Grade::Strong, true)));
+
+        profiles::delete(&pool, a).await.unwrap();
+        assert_eq!(verdict(&pool, a, b).await, None);
+        join_pool(&pool, a, true).await;
+        let res = crate::routes::build_app(test_state_with_llm(pool.clone()))
+            .oneshot(
+                Request::get(format!("/v1/match/candidates/{a}"))
+                    .header(CALLER_SECRET_HEADER, TEST_SECRET)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
-            .unwrap()
-            .is_empty());
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(queue(&pool).await, [pair(a, b)]);
+
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+        assert_eq!(r.judged, 1);
+        assert_eq!(verdict(&pool, a, b).await, Some((Grade::Strong, true)));
     }
 }

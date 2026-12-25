@@ -8,16 +8,27 @@ use std::time::Duration;
 use serde::Deserialize;
 
 pub const MIN_CALLER_SECRET_LEN: usize = 32;
-/// One year; a longer minimum interval would overflow the sweeper's clock
-/// arithmetic and means "never" anyway.
-const MAX_AUTOBIO_MIN_INTERVAL_SECS: u64 = 31_536_000;
+/// One year: the ceiling of `VIEWS_REWALK_SECS`. Zero is how the re-walk is
+/// turned off.
+const MAX_VIEWS_REWALK_SECS: u64 = 31_536_000;
+
+/// The categories a view is filed under, in the order used everywhere.
+pub const CATEGORIES: [&str; 7] = [
+    "values",
+    "love",
+    "life",
+    "friendship",
+    "world",
+    "kink",
+    "taste",
+];
 
 #[derive(Clone)]
 pub struct EngineConfig {
     pub base_url: String,
     pub export_secret: String,
-    /// Unset turns the facts step off; autobio then runs on memory material alone.
-    pub facts_secret: Option<String>,
+    /// Unset turns the views step off.
+    pub views_secret: Option<String>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -26,14 +37,14 @@ impl std::fmt::Debug for EngineConfig {
             .field("base_url", &self.base_url)
             .field("export_secret", &"<redacted>")
             .field(
-                "facts_secret",
-                &self.facts_secret.as_ref().map(|_| "<redacted>"),
+                "views_secret",
+                &self.views_secret.as_ref().map(|_| "<redacted>"),
             )
             .finish()
     }
 }
 
-/// An OpenAI-compatible chat-completions endpoint for the concept step.
+/// An OpenAI-compatible chat-completions endpoint for the model steps.
 #[derive(Clone)]
 pub struct LlmConfig {
     pub base_url: String,
@@ -80,14 +91,14 @@ pub struct Config {
     pub weights_path: PathBuf,
     pub llm: Option<LlmConfig>,
     pub concept_max_per_tick: i64,
-    pub autobio_max_per_tick: i64,
-    pub autobio_min_interval: Duration,
-    pub autobio_model: Option<String>,
-    /// Most pieces of material one autobio call carries.
-    pub autobio_max_material_per_call: usize,
     pub judge_max_per_tick: i64,
     pub judge_top_k: usize,
     pub judge_model: Option<String>,
+    /// Most memories of one domain the judge reads about a person.
+    pub judge_max_memories_per_domain: i64,
+    /// How often the views export is read again from the start; zero turns
+    /// the re-walk off.
+    pub views_rewalk: Duration,
 }
 
 impl std::fmt::Debug for Config {
@@ -103,16 +114,14 @@ impl std::fmt::Debug for Config {
             .field("weights_path", &self.weights_path)
             .field("llm", &self.llm)
             .field("concept_max_per_tick", &self.concept_max_per_tick)
-            .field("autobio_max_per_tick", &self.autobio_max_per_tick)
-            .field("autobio_min_interval", &self.autobio_min_interval)
-            .field("autobio_model", &self.autobio_model)
-            .field(
-                "autobio_max_material_per_call",
-                &self.autobio_max_material_per_call,
-            )
             .field("judge_max_per_tick", &self.judge_max_per_tick)
             .field("judge_top_k", &self.judge_top_k)
             .field("judge_model", &self.judge_model)
+            .field(
+                "judge_max_memories_per_domain",
+                &self.judge_max_memories_per_domain,
+            )
+            .field("views_rewalk", &self.views_rewalk)
             .finish()
     }
 }
@@ -126,8 +135,8 @@ pub struct GeoLevels {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Weights {
-    pub interests: f64,
-    pub personality_traits: f64,
+    /// One weight per category, in `CATEGORIES` order.
+    pub categories: [f64; 7],
     pub geo: f64,
     pub geo_levels: GeoLevels,
 }
@@ -135,8 +144,7 @@ pub struct Weights {
 impl Default for Weights {
     fn default() -> Self {
         Self {
-            interests: 0.5,
-            personality_traits: 0.3,
+            categories: [0.1, 0.3, 0.1, 0.05, 0.1, 0.3, 0.1],
             geo: 0.2,
             geo_levels: GeoLevels {
                 city: 1.0,
@@ -205,7 +213,7 @@ impl Config {
             (Some(base_url), Some(export_secret)) => Some(EngineConfig {
                 base_url: base_url.trim_end_matches('/').to_string(),
                 export_secret,
-                facts_secret: nonblank("ENGINE_FACTS_SECRET"),
+                views_secret: nonblank("ENGINE_VIEWS_SECRET"),
             }),
             (Some(_), None) => {
                 return Err("ENGINE_BASE_URL is set but ENGINE_EXPORT_SECRET is not".into())
@@ -214,9 +222,9 @@ impl Config {
                 return Err("ENGINE_EXPORT_SECRET is set but ENGINE_BASE_URL is not".into())
             }
         };
-        if engine.is_none() && nonblank("ENGINE_FACTS_SECRET").is_some() {
+        if engine.is_none() && nonblank("ENGINE_VIEWS_SECRET").is_some() {
             return Err(
-                "ENGINE_FACTS_SECRET is set but ENGINE_BASE_URL and ENGINE_EXPORT_SECRET are not"
+                "ENGINE_VIEWS_SECRET is set but ENGINE_BASE_URL and ENGINE_EXPORT_SECRET are not"
                     .into(),
             );
         }
@@ -269,25 +277,23 @@ impl Config {
             200,
         )?;
         // Zero turns that model step off.
-        let autobio_max_per_tick =
-            non_negative(nonblank("AUTOBIO_MAX_PER_TICK"), "AUTOBIO_MAX_PER_TICK", 50)?;
-        let autobio_max_material_per_call = positive(
-            nonblank("AUTOBIO_MAX_MATERIAL_PER_CALL"),
-            "AUTOBIO_MAX_MATERIAL_PER_CALL",
-            300,
-        )? as usize;
         let judge_max_per_tick =
             non_negative(nonblank("JUDGE_MAX_PER_TICK"), "JUDGE_MAX_PER_TICK", 100)?;
         let judge_top_k = positive(nonblank("JUDGE_TOP_K"), "JUDGE_TOP_K", 10)? as usize;
-        let autobio_min_interval = match nonblank("AUTOBIO_MIN_INTERVAL_SECS") {
-            None => Duration::from_secs(3600),
+        let judge_max_memories_per_domain = positive(
+            nonblank("JUDGE_MAX_MEMORIES_PER_DOMAIN"),
+            "JUDGE_MAX_MEMORIES_PER_DOMAIN",
+            40,
+        )?;
+        let views_rewalk = match nonblank("VIEWS_REWALK_SECS") {
+            None => Duration::from_secs(86_400),
             Some(s) => {
                 let secs: u64 = s
                     .parse()
-                    .map_err(|_| format!("AUTOBIO_MIN_INTERVAL_SECS is not a number: {s}"))?;
-                if secs > MAX_AUTOBIO_MIN_INTERVAL_SECS {
+                    .map_err(|_| format!("VIEWS_REWALK_SECS is not a number: {s}"))?;
+                if secs > MAX_VIEWS_REWALK_SECS {
                     return Err(format!(
-                        "AUTOBIO_MIN_INTERVAL_SECS must be at most {MAX_AUTOBIO_MIN_INTERVAL_SECS} (one year): {s}"
+                        "VIEWS_REWALK_SECS must be at most {MAX_VIEWS_REWALK_SECS} (one year): {s}"
                     ));
                 }
                 Duration::from_secs(secs)
@@ -305,13 +311,11 @@ impl Config {
                 .unwrap_or_else(|| "pothos.toml".into()),
             llm,
             concept_max_per_tick,
-            autobio_max_per_tick,
-            autobio_min_interval,
-            autobio_model: nonblank("AUTOBIO_MODEL"),
-            autobio_max_material_per_call,
             judge_max_per_tick,
             judge_top_k,
             judge_model: nonblank("JUDGE_MODEL"),
+            judge_max_memories_per_domain,
+            views_rewalk,
         })
     }
 }
@@ -324,8 +328,13 @@ struct WeightsFile {
 
 #[derive(Deserialize)]
 struct WeightsSection {
-    interests: f64,
-    personality_traits: f64,
+    values: f64,
+    love: f64,
+    life: f64,
+    friendship: f64,
+    world: f64,
+    kink: f64,
+    taste: f64,
     geo: f64,
 }
 
@@ -336,12 +345,22 @@ impl Weights {
         Self::parse(&text)
     }
 
+    /// All eight weights are required, non-negative, and their sum is finite and
+    /// above zero.
     pub fn parse(toml_text: &str) -> Result<Self, String> {
         let f: WeightsFile = toml::from_str(toml_text).map_err(|e| format!("weights toml: {e}"))?;
+        let s = f.weights;
         let w = Self {
-            interests: f.weights.interests,
-            personality_traits: f.weights.personality_traits,
-            geo: f.weights.geo,
+            categories: [
+                s.values,
+                s.love,
+                s.life,
+                s.friendship,
+                s.world,
+                s.kink,
+                s.taste,
+            ],
+            geo: s.geo,
             geo_levels: f.geo,
         };
         let geo_levels = [
@@ -349,14 +368,12 @@ impl Weights {
             ("geo.region", w.geo_levels.region),
             ("geo.country", w.geo_levels.country),
         ];
-        for (name, v) in [
-            ("weights.interests", w.interests),
-            ("weights.personality_traits", w.personality_traits),
-            ("weights.geo", w.geo),
-        ]
-        .into_iter()
-        .chain(geo_levels)
-        {
+        let weights = CATEGORIES
+            .iter()
+            .zip(w.categories)
+            .map(|(category, v)| (format!("weights.{category}"), v))
+            .chain([("weights.geo".to_string(), w.geo)]);
+        for (name, v) in weights.chain(geo_levels.map(|(name, v)| (name.to_string(), v))) {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("{name} must be a non-negative number, got {v}"));
             }
@@ -367,15 +384,28 @@ impl Weights {
                 return Err(format!("{name} must be at most 1.0, got {v}"));
             }
         }
-        if w.interests + w.personality_traits + w.geo <= 0.0 {
-            return Err("weights sum must be > 0".into());
+        // Weights that are finite one by one can still add up to infinity.
+        if !w.total().is_finite() || w.total() <= 0.0 {
+            return Err("weights sum must be finite and > 0".into());
         }
         Ok(w)
     }
 
     /// Divisor that maps the weighted sum onto [0, 1].
     pub fn total(&self) -> f64 {
-        self.interests + self.personality_traits + self.geo
+        self.categories.iter().sum::<f64>() + self.geo
+    }
+
+    /// The categories with a weight above zero, in `CATEGORIES` order. A
+    /// category at zero is switched off: its views are not filed under topics,
+    /// not scored, and not shown to the judge.
+    pub fn open_categories(&self) -> Vec<String> {
+        CATEGORIES
+            .iter()
+            .zip(self.categories)
+            .filter(|(_, weight)| *weight > 0.0)
+            .map(|(category, _)| category.to_string())
+            .collect()
     }
 }
 
@@ -421,18 +451,18 @@ pub fn load_label_language(path: &Path) -> Result<String, String> {
 }
 
 #[derive(Deserialize, Default)]
-struct AutobioFile {
+struct JudgeFile {
     #[serde(default)]
-    autobio: AutobioSection,
+    judge: JudgeSection,
 }
 
 #[derive(Deserialize)]
-struct AutobioSection {
+struct JudgeSection {
     #[serde(default = "default_label_language")]
     language: String,
 }
 
-impl Default for AutobioSection {
+impl Default for JudgeSection {
     fn default() -> Self {
         Self {
             language: default_label_language(),
@@ -440,21 +470,21 @@ impl Default for AutobioSection {
     }
 }
 
-/// `[autobio] language`: the language entries and judge rationales are
-/// written in. `en` when absent.
-pub fn autobio_language(toml_text: &str) -> Result<String, String> {
-    let f: AutobioFile = toml::from_str(toml_text).map_err(|e| format!("pothos toml: {e}"))?;
-    let lang = f.autobio.language.trim().to_string();
+/// `[judge] language`: the language the judge's rationale is written in.
+/// `en` when absent.
+pub fn judge_language(toml_text: &str) -> Result<String, String> {
+    let f: JudgeFile = toml::from_str(toml_text).map_err(|e| format!("pothos toml: {e}"))?;
+    let lang = f.judge.language.trim().to_string();
     if lang.is_empty() {
-        return Err("autobio.language must not be blank".into());
+        return Err("judge.language must not be blank".into());
     }
     Ok(lang)
 }
 
-pub fn load_autobio_language(path: &Path) -> Result<String, String> {
+pub fn load_judge_language(path: &Path) -> Result<String, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read weights file {}: {e}", path.display()))?;
-    autobio_language(&text)
+    judge_language(&text)
 }
 
 #[cfg(test)]
@@ -516,20 +546,22 @@ mod tests {
         .unwrap();
         let e = c.engine.unwrap();
         assert_eq!(e.base_url, "http://engine:8080", "trailing slash trimmed");
-        assert!(e.facts_secret.is_none(), "unset facts secret stays unset");
+        assert!(e.views_secret.is_none(), "unset views secret stays unset");
     }
 
     #[test]
-    fn facts_secret_rides_the_engine_pair() {
+    fn views_secret_rides_the_engine_pair() {
         let c = Config::parse(env(&[
             ("DATABASE_URL", "postgres://x"),
             ("POTHOS_CALLER_SECRET", SECRET),
             ("ENGINE_BASE_URL", "http://engine:8080"),
             ("ENGINE_EXPORT_SECRET", SECRET),
-            ("ENGINE_FACTS_SECRET", "f-secret"),
+            ("ENGINE_VIEWS_SECRET", "v-secret"),
         ]))
         .unwrap();
-        assert_eq!(c.engine.unwrap().facts_secret.as_deref(), Some("f-secret"));
+        let e = c.engine.unwrap();
+        assert_eq!(e.views_secret.as_deref(), Some("v-secret"));
+        assert!(!format!("{e:?}").contains("v-secret"), "{e:?}");
 
         // Blank counts as unset.
         let c = Config::parse(env(&[
@@ -537,19 +569,19 @@ mod tests {
             ("POTHOS_CALLER_SECRET", SECRET),
             ("ENGINE_BASE_URL", "http://engine:8080"),
             ("ENGINE_EXPORT_SECRET", SECRET),
-            ("ENGINE_FACTS_SECRET", "   "),
+            ("ENGINE_VIEWS_SECRET", "   "),
         ]))
         .unwrap();
-        assert!(c.engine.unwrap().facts_secret.is_none());
+        assert!(c.engine.unwrap().views_secret.is_none());
 
         // Set without the engine pair refuses boot.
         let err = Config::parse(env(&[
             ("DATABASE_URL", "postgres://x"),
             ("POTHOS_CALLER_SECRET", SECRET),
-            ("ENGINE_FACTS_SECRET", "f-secret"),
+            ("ENGINE_VIEWS_SECRET", "v-secret"),
         ]))
         .unwrap_err();
-        assert!(err.contains("ENGINE_FACTS_SECRET"), "{err}");
+        assert!(err.contains("ENGINE_VIEWS_SECRET"), "{err}");
     }
 
     #[test]
@@ -568,49 +600,123 @@ mod tests {
         }
     }
 
+    /// The shipped weights file with each `key = …` line given a new value.
+    fn weights_with(pairs: &[(&str, &str)]) -> String {
+        include_str!("../pothos.toml")
+            .lines()
+            .map(|line| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| line.starts_with(&format!("{key} =")))
+                    .map(|(key, value)| format!("{key} = {value}"))
+                    .unwrap_or_else(|| line.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
-    fn weights_parse_and_reject_negatives() {
-        let w = Weights::parse(
-            "[weights]\ninterests = 0.5\npersonality_traits = 0.3\ngeo = 0.2\n\
-             [geo]\ncity = 1.0\nregion = 0.6\ncountry = 0.3\n",
-        )
-        .unwrap();
+    fn the_shipped_pothos_toml_parses_to_the_defaults() {
+        let w = Weights::parse(include_str!("../pothos.toml")).unwrap();
         assert_eq!(w, Weights::default());
+        assert_eq!(
+            CATEGORIES,
+            [
+                "values",
+                "love",
+                "life",
+                "friendship",
+                "world",
+                "kink",
+                "taste"
+            ]
+        );
+        assert_eq!(w.categories, [0.1, 0.3, 0.1, 0.05, 0.1, 0.3, 0.1]);
+        assert_eq!(w.geo, 0.2);
+        assert_eq!(
+            (w.geo_levels.city, w.geo_levels.region, w.geo_levels.country),
+            (1.0, 0.6, 0.3)
+        );
+    }
 
-        let err = Weights::parse(
-            "[weights]\ninterests = -1\npersonality_traits = 0.3\ngeo = 0.2\n\
-             [geo]\ncity = 1.0\nregion = 0.6\ncountry = 0.3\n",
+    #[test]
+    fn a_weights_file_missing_any_of_the_eight_is_refused() {
+        let shipped = include_str!("../pothos.toml");
+        for key in CATEGORIES.into_iter().chain(["geo"]) {
+            let kept: Vec<&str> = shipped
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{key} =")))
+                .collect();
+            assert_eq!(kept.len() + 1, shipped.lines().count(), "{key}");
+            let err = Weights::parse(&kept.join("\n")).unwrap_err();
+            assert!(err.contains(&format!("missing field `{key}`")), "{err}");
+        }
+        // A file that names other weights than these eight.
+        assert!(Weights::parse(
+            "[weights]\ninterests = 0.5\npersonality_traits = 0.3\ngeo = 0.2\n\
+             [geo]\ncity = 1.0\nregion = 0.6\ncountry = 0.3\n"
         )
-        .unwrap_err();
-        assert!(err.contains("negative"));
+        .is_err());
+    }
 
-        let err = Weights::parse(
-            "[weights]\ninterests = 0\npersonality_traits = 0\ngeo = 0\n\
-             [geo]\ncity = 1.0\nregion = 0.6\ncountry = 0.3\n",
-        )
-        .unwrap_err();
-        assert!(err.contains("sum"));
+    #[test]
+    fn weights_must_be_non_negative_finite_and_sum_above_zero() {
+        for key in ["love", "geo"] {
+            for bad in ["-1", "nan", "inf"] {
+                let err = Weights::parse(&weights_with(&[(key, bad)])).unwrap_err();
+                assert!(
+                    err.contains(&format!("weights.{key}")),
+                    "{key}={bad}: {err}"
+                );
+            }
+        }
+        let zeros: Vec<(&str, &str)> = CATEGORIES
+            .into_iter()
+            .chain(["geo"])
+            .map(|key| (key, "0"))
+            .collect();
+        let err = Weights::parse(&weights_with(&zeros)).unwrap_err();
+        assert!(err.contains("sum"), "{err}");
+        // Each finite, the sum not.
+        let err =
+            Weights::parse(&weights_with(&[("love", "1e308"), ("kink", "1e308")])).unwrap_err();
+        assert!(err.contains("sum"), "{err}");
+    }
+
+    #[test]
+    fn all_categories_at_zero_with_geo_on_is_accepted() {
+        let zeros: Vec<(&str, &str)> = CATEGORIES.into_iter().map(|key| (key, "0")).collect();
+        let w = Weights::parse(&weights_with(&zeros)).unwrap();
+        assert_eq!(w.categories, [0.0; 7]);
+        assert_eq!(w.total(), 0.2);
+        assert!(w.open_categories().is_empty());
+    }
+
+    #[test]
+    fn open_categories_lists_only_positive_weights_in_order() {
+        assert_eq!(Weights::default().open_categories(), CATEGORIES);
+        let w = Weights::parse(&weights_with(&[("love", "0"), ("taste", "0.0")])).unwrap();
+        assert_eq!(
+            w.open_categories(),
+            ["values", "life", "friendship", "world", "kink"]
+        );
     }
 
     #[test]
     fn geo_levels_above_one_are_rejected_by_name() {
         for key in ["city", "region", "country"] {
-            let mut levels = [("city", "1.0"), ("region", "0.6"), ("country", "0.3")];
-            levels.iter_mut().find(|(k, _)| *k == key).unwrap().1 = "1.5";
-            let geo: String = levels.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
-            let err = Weights::parse(&format!(
-                "[weights]\ninterests = 0.5\npersonality_traits = 0.3\ngeo = 0.2\n[geo]\n{geo}"
-            ))
-            .unwrap_err();
+            let err = Weights::parse(&weights_with(&[(key, "1.5")])).unwrap_err();
             assert!(err.contains(&format!("geo.{key}")), "{err}");
         }
         // Exactly 1.0 is the ceiling, not over it.
-        assert!(Weights::parse(
-            "[weights]\ninterests = 0.5\npersonality_traits = 0.3\ngeo = 0.2\n\
-             [geo]\ncity = 1.0\nregion = 1.0\ncountry = 1.0\n"
-        )
+        assert!(Weights::parse(&weights_with(&[
+            ("city", "1.0"),
+            ("region", "1.0"),
+            ("country", "1.0")
+        ]))
         .is_ok());
     }
+
     #[test]
     fn llm_config_debug_redacts_the_key() {
         let c = LlmConfig {
@@ -782,10 +888,7 @@ mod tests {
 
     #[test]
     fn label_language_defaults_to_en_and_rejects_blank() {
-        assert_eq!(
-            label_language("[weights]\ninterests = 0.5\n").unwrap(),
-            "en"
-        );
+        assert_eq!(label_language("[weights]\nlove = 0.3\n").unwrap(), "en");
         assert_eq!(
             label_language("[concepts]\nlabel_language = \"zh-Hans\"\n").unwrap(),
             "zh-Hans"
@@ -799,68 +902,77 @@ mod tests {
     }
 
     #[test]
-    fn autobio_settings_default_and_validate() {
+    fn views_rewalk_defaults_to_a_day_and_is_bounded_to_a_year() {
         let base = [
             ("DATABASE_URL", "postgres://x"),
             ("POTHOS_CALLER_SECRET", SECRET),
         ];
-        let c = Config::parse(env(&base)).unwrap();
-        assert_eq!(c.autobio_max_per_tick, 50);
-        assert_eq!(c.autobio_min_interval, Duration::from_secs(3600));
-        assert!(c.autobio_model.is_none());
-        assert_eq!(c.autobio_max_material_per_call, 300);
-
-        for (k, bad) in [
-            ("AUTOBIO_MAX_PER_TICK", "-1"),
-            ("AUTOBIO_MAX_PER_TICK", "x"),
-            ("AUTOBIO_MIN_INTERVAL_SECS", "-1"),
-            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "0"),
-            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "-1"),
-            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "x"),
-        ] {
+        assert_eq!(
+            Config::parse(env(&base)).unwrap().views_rewalk,
+            Duration::from_secs(86_400)
+        );
+        // Zero turns the re-walk off.
+        for (value, secs) in [("0", 0), ("600", 600), ("31536000", 31_536_000)] {
             let mut all = base.to_vec();
-            all.push((k, bad));
-            let err = Config::parse(env(&all)).unwrap_err();
-            assert!(err.contains(k), "{k}={bad}: {err}");
+            all.push(("VIEWS_REWALK_SECS", value));
+            assert_eq!(
+                Config::parse(env(&all)).unwrap().views_rewalk,
+                Duration::from_secs(secs)
+            );
         }
-
-        // Zero turns the step off.
-        let mut all = base.to_vec();
-        all.push(("AUTOBIO_MAX_PER_TICK", "0"));
-        assert_eq!(Config::parse(env(&all)).unwrap().autobio_max_per_tick, 0);
-
-        let mut all = base.to_vec();
-        all.extend([
-            ("AUTOBIO_MAX_PER_TICK", "5"),
-            ("AUTOBIO_MIN_INTERVAL_SECS", "0"),
-            ("AUTOBIO_MODEL", "big-model"),
-            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "25"),
-        ]);
-        let c = Config::parse(env(&all)).unwrap();
-        assert_eq!(c.autobio_max_per_tick, 5);
-        assert_eq!(c.autobio_min_interval, Duration::ZERO);
-        assert_eq!(c.autobio_model.as_deref(), Some("big-model"));
-        assert_eq!(c.autobio_max_material_per_call, 25);
+        for bad in ["31536001", "abc", "-1"] {
+            let mut all = base.to_vec();
+            all.push(("VIEWS_REWALK_SECS", bad));
+            let err = Config::parse(env(&all)).unwrap_err();
+            assert!(err.contains("VIEWS_REWALK_SECS"), "{bad}: {err}");
+        }
     }
 
     #[test]
-    fn autobio_min_interval_is_bounded_to_a_year() {
+    fn judge_max_memories_per_domain_defaults_to_40_and_must_be_positive() {
         let base = [
             ("DATABASE_URL", "postgres://x"),
             ("POTHOS_CALLER_SECRET", SECRET),
         ];
-        let mut all = base.to_vec();
-        all.push(("AUTOBIO_MIN_INTERVAL_SECS", "31536000"));
         assert_eq!(
-            Config::parse(env(&all)).unwrap().autobio_min_interval,
-            Duration::from_secs(31_536_000)
+            Config::parse(env(&base))
+                .unwrap()
+                .judge_max_memories_per_domain,
+            40
         );
-        for bad in ["31536001", "18446744073709551615"] {
+        let mut all = base.to_vec();
+        all.push(("JUDGE_MAX_MEMORIES_PER_DOMAIN", "5"));
+        assert_eq!(
+            Config::parse(env(&all))
+                .unwrap()
+                .judge_max_memories_per_domain,
+            5
+        );
+        for bad in ["0", "-1", "x"] {
             let mut all = base.to_vec();
-            all.push(("AUTOBIO_MIN_INTERVAL_SECS", bad));
+            all.push(("JUDGE_MAX_MEMORIES_PER_DOMAIN", bad));
             let err = Config::parse(env(&all)).unwrap_err();
-            assert!(err.contains("AUTOBIO_MIN_INTERVAL_SECS"), "{bad}: {err}");
+            assert!(
+                err.contains("JUDGE_MAX_MEMORIES_PER_DOMAIN"),
+                "{bad}: {err}"
+            );
         }
+    }
+
+    #[test]
+    fn variables_this_service_does_not_read_are_ignored() {
+        let c = Config::parse(env(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("POTHOS_CALLER_SECRET", SECRET),
+            ("ENGINE_FACTS_SECRET", "f-secret"),
+            ("AUTOBIO_MAX_PER_TICK", "abc"),
+            ("AUTOBIO_MIN_INTERVAL_SECS", "-1"),
+            ("AUTOBIO_MAX_MATERIAL_PER_CALL", "0"),
+            ("AUTOBIO_MODEL", "big-model"),
+        ]))
+        .unwrap();
+        assert!(c.engine.is_none());
+        assert!(c.judge_model.is_none());
     }
 
     #[test]
@@ -921,21 +1033,29 @@ mod tests {
     }
 
     #[test]
-    fn autobio_language_defaults_to_en_and_rejects_blank() {
+    fn judge_language_defaults_to_en_and_refuses_blank() {
+        assert_eq!(judge_language("[weights]\nlove = 0.3\n").unwrap(), "en");
         assert_eq!(
-            autobio_language("[weights]\ninterests = 0.5\n").unwrap(),
-            "en"
-        );
-        assert_eq!(
-            autobio_language("[autobio]\nlanguage = \"zh-Hans\"\n").unwrap(),
+            judge_language("[judge]\nlanguage = \"zh-Hans\"\n").unwrap(),
             "zh-Hans"
         );
-        assert!(autobio_language("[autobio]\nlanguage = \" \"\n")
+        assert!(judge_language("[judge]\nlanguage = \" \"\n")
             .unwrap_err()
-            .contains("autobio.language"));
+            .contains("judge.language"));
         assert_eq!(
-            autobio_language(include_str!("../pothos.toml")).unwrap(),
+            judge_language(include_str!("../pothos.toml")).unwrap(),
             "en"
         );
+    }
+
+    #[test]
+    fn an_autobio_table_in_the_file_is_ignored() {
+        let text = format!(
+            "{}\n[autobio]\nlanguage = \"zh-Hans\"\n",
+            include_str!("../pothos.toml")
+        );
+        assert_eq!(Weights::parse(&text).unwrap(), Weights::default());
+        assert_eq!(judge_language(&text).unwrap(), "en");
+        assert_eq!(label_language(&text).unwrap(), "en");
     }
 }

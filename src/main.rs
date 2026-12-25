@@ -3,7 +3,6 @@
 //! Subcommands: `serve` (default) · `migrate` · `print-openapi`.
 
 mod auth;
-mod autobio;
 mod concepts;
 mod config;
 mod db;
@@ -19,7 +18,7 @@ mod sweeper;
 
 use std::sync::Arc;
 
-/// Autobio and judge replies can be long; the concept step keeps the 60 s default.
+/// The judge's reply can be long; the concept step keeps the 60 s default.
 const LONG_CALL: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[tokio::main]
@@ -76,8 +75,15 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::Config::from_env()?;
     let weights = config::Weights::load(&config.weights_path)?;
     let label_language = config::load_label_language(&config.weights_path)?;
-    let autobio_language = config::load_autobio_language(&config.weights_path)?;
+    let judge_language = config::load_judge_language(&config.weights_path)?;
     let pool = db::connect(&config.database_url).await?;
+    // Without the current schema the routes and the sweeper could only fail.
+    sqlx::query("SELECT 1 FROM pothos.view_cursor")
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            format!("cannot read pothos.view_cursor, which this version needs; run `migrate` first: {e}")
+        })?;
     let bind_addr = config.bind_addr.clone();
     let state = state::AppState {
         pool,
@@ -88,24 +94,9 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
         client: llm::LlmClient::new(llm),
         label_language,
         max_per_tick: state.config.concept_max_per_tick,
+        open: state.weights.open_categories(),
     });
-    // A per-tick cap of 0 turns that step off.
-    let autobio_task = state
-        .config
-        .llm
-        .as_ref()
-        .filter(|_| state.config.autobio_max_per_tick > 0)
-        .map(|llm| autobio::AutobioTask {
-            client: llm::LlmClient::with_timeout(
-                &llm.with_model(state.config.autobio_model.as_deref()),
-                LONG_CALL,
-            ),
-            language: autobio_language.clone(),
-            max_per_tick: state.config.autobio_max_per_tick,
-            min_interval: chrono::Duration::from_std(state.config.autobio_min_interval)
-                .expect("interval fits"),
-            max_material: state.config.autobio_max_material_per_call,
-        });
+    // A per-tick cap of 0 turns the judge off.
     let judge_task = state
         .config
         .llm
@@ -116,22 +107,30 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
                 &llm.with_model(state.config.judge_model.as_deref()),
                 LONG_CALL,
             ),
-            language: autobio_language,
+            language: judge_language,
             max_per_tick: state.config.judge_max_per_tick,
+            open: state.weights.open_categories(),
+            max_memories_per_domain: state.config.judge_max_memories_per_domain,
         });
     match (&state.config.engine, state.config.sweep_interval) {
         (Some(engine), interval) if interval > std::time::Duration::ZERO => {
             let client = engine_client::EngineClient::new(engine);
             let models_on = concept_task.is_some();
+            let views_on = client.has_views();
             tokio::spawn(sweeper::run_loop(
                 state.pool.clone(),
                 client,
                 concept_task,
-                autobio_task,
                 judge_task,
                 interval,
+                state.config.views_rewalk,
             ));
-            tracing::info!(every_secs = interval.as_secs(), engine = %engine.base_url, models = models_on, "mirror sweeper on");
+            tracing::info!(every_secs = interval.as_secs(), engine = %engine.base_url, views = views_on, models = models_on, "mirror sweeper on");
+            if !views_on {
+                tracing::warn!(
+                    "ENGINE_VIEWS_SECRET is not set: views are not read, and with none mirrored scores are geography only"
+                );
+            }
         }
         _ => tracing::info!(
             "mirror sweeper off (no ENGINE_* config or SWEEP_DISABLED); the model steps run only with it"

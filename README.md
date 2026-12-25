@@ -2,52 +2,112 @@
 
 An open-source matchmaking engine. It reads what an AI companion has learned about a person and ranks the real people who could meet them — with the reason attached.
 
-- **Hard filter in SQL**: bidirectional gender, bidirectional age window, bidirectional deal-breakers. Missing data never excludes anyone.
-- **Profile merging**: every phrase the engine has ever exported is kept, and an LLM files each distinct phrase under a shared vocabulary of concepts, so "listens to old jazz" and "weekend jazz bars" meet at "jazz". Without a model configured, phrases match literally.
-- **Soft score in Rust**: overlap coefficient per dimension over concepts (`|A∩B| / min(|A|,|B|)`), geo by level, weighted into `[0, 1]`. Every candidate comes back with the shared concepts that produced the score.
-- **Autobio and judge**: each pool member gets an autobio, short dated statements with their sources — the engine's ledger facts and extracted memories — kept up to date by an LLM. A judge reads two autobios and grades the pair; the grade reranks the candidate list.
-- **Nothing persisted about matches.** The ranking is computed on request; "seen / skipped / matched" is the product layer's state. The judge's grades are cached per pair and per autobio version.
+- **Hard filter in SQL**: bidirectional gender, bidirectional age window. Missing data never excludes anyone, and nothing a person said to the companion does either.
+- **Topics**: the companion's engine keeps *views*, one-sentence statements of where a person stands. An LLM files each usable view under up to three stance-free topics from a shared vocabulary, so "believes in marriage" and "does not believe in marriage" meet at "marriage".
+- **Soft score in Rust**: overlap coefficient per category over topics (`|A∩B| / min(|A|,|B|)`), geo by level, weighted into `[0, 1]`. Every candidate comes back with the shared topics that produced the score.
+- **Judge**: an LLM reads both users' views and shared memories and grades the pair; the grade reranks the candidate list. Nobody is dropped.
+- **Nothing persisted about matches.** The ranking is computed on request; "seen / skipped / matched" is the product layer's state. The judge's grades are cached per pair, with the version of each user it read.
 
-Two inputs:
+Three inputs:
 
 | Mirror | Source | How it arrives |
 |---|---|---|
-| `pothos.insight_mirror` + `pothos.observed_phrases`, `pothos.memory_mirror`, `pothos.fact_mirror` | an [eros-engine](https://github.com/etherfunlab/eros-engine) deployment's `GET /svc/v1/insights/changes`, `GET /svc/v1/memories/changes` and `GET /svc/v1/facts/changes` | pulled by the built-in sweeper |
+| `pothos.view_mirror` | an [eros-engine](https://github.com/etherfunlab/eros-engine) deployment's `GET /svc/v1/views/changes` | pulled by the built-in sweeper |
+| `pothos.memory_mirror` | the same deployment's `GET /svc/v1/memories/changes` | pulled by the built-in sweeper |
 | `pothos.match_profiles` | the product layer's self-filled profile (gender, who they seek, birth date, country / region / city, age window) | pushed via `PUT /v1/profiles/{user_id}` |
 
-The sweeper polls each export every `SWEEP_INTERVAL_SECS`, resuming a few seconds behind the last row it stored (the engine stamps a row's time when a write starts but the row is visible only at commit). Re-fetched rows are idempotent upserts. Array items are stored trimmed, lowercase and cut to 2000 bytes, one row per phrase; the export's text columns are derived summaries of the fact ledger and are not read. A fact re-seen by the engine updates its mirrored row and counts as new autobio material; an unchanged re-fetch does not.
+A user is in the *pool* when their `match_profiles` row has `active: true`. The mirrors hold every user the engine exports; only pool members' views and memories are sent to a model.
 
-Each sweep starts with the engine's deletion stream (`GET /svc/v1/insights/deletions`): a user the engine erased loses their mirrored rows and everything derived here — autobio entries (deleted ones included), autobio state, verdicts and queued pairs. Their `match_profiles` row is the product layer's and stays; see Data lifecycle.
+## The sweep
 
-The row-deletion stream comes next (`GET /svc/v1/rows/deletions`): each row names one memory or one fact its owner deleted at the engine. The mirrored row is dropped and its id is kept, so a changes page that arrives late cannot bring it back; a kind other than `memory` or `fact` is skipped.
+The sweeper runs six steps in this order, then waits `SWEEP_INTERVAL_SECS` and starts again:
 
-## Profile merging
+| Step | Reads | Needs |
+|---|---|---|
+| 1. Erased users | `GET /svc/v1/insights/deletions` | `ENGINE_EXPORT_SECRET` |
+| 2. Deleted rows | `GET /svc/v1/rows/deletions` | `ENGINE_EXPORT_SECRET` |
+| 3. Memories | `GET /svc/v1/memories/changes` | `ENGINE_EXPORT_SECRET` |
+| 4. Views | `GET /svc/v1/views/changes` | `ENGINE_VIEWS_SECRET`; unset, nothing is requested |
+| 5. Concept step | the mirrored views | `LLM_*` |
+| 6. Judge | the mirrored views and memories | `LLM_*` |
 
-The engine overwrites a person's arrays wholesale on each extraction, so an item can vanish from one export to the next. `pothos.observed_phrases` keeps every array phrase ever exported, with `first_seen_at` / `last_seen_at`; a row is *current* when the latest export carried it. A phrase is cut to at most 2000 bytes at a character boundary before it enters the ledger, which keeps a row under Postgres's btree entry limit; a cut is logged without the text.
+A step that fails logs a warning, the later ones still run, and the next sweep tries again. There is one exception: when step 1 or 2 fails, for whatever reason, steps 5 and 6 are skipped for that sweep, because the mirrors may still hold something its owner deleted. Each page is stored together with its cursor, so a step that fails midway resumes from the last page that landed; a re-walk of the views (below) starts over instead. Each walk starts a few seconds behind the last row it stored (the engine stamps a row's time when a write starts but the row is visible only at commit); a row read again unchanged has no effect.
 
-After each sweep, the concept step sends undecided phrases to an OpenAI-compatible model, 40 per call and at most `CONCEPT_MAX_PER_TICK` per sweep, with the whole vocabulary in the prompt. For each phrase the model reuses a concept, coins one, or answers none. Decisions are global — a phrase is sent once, whoever wrote it — and record the model that made them; delete a `pothos.phrase_decisions` row to have that phrase decided again.
+Run the sweeper on one instance only; set `SWEEP_DISABLED=1` on the others.
 
-- Soft scoring uses every concept a person has ever had.
-- Deal-breakers compare current concepts only, on both sides, so a phrase the engine has since dropped never excludes anyone.
-- A phrase not yet decided takes part as itself; a phrase decided as "none" takes no part.
+## Views and topics
 
-New concepts are written in `[concepts] label_language` from `pothos.toml` (default `en`). Run the sweeper on one instance only; set `SWEEP_DISABLED=1` on the others.
+A view has a category, a statement and a `level`, the engine's confidence in it: `past`, `low`, `mid`, `high`, or `null` when the engine computed none. Every view is mirrored. A view is *confident* at `mid` or `high`, and *usable* when it is confident and its category is switched on; only usable views are filed, scored and shown to the judge. An unknown level or category is mirrored and never used.
 
-## Autobio
+The weights `pothos.toml` ships with, one per category plus `geo`:
 
-Every user with a `match_profiles` row (any `active`) gets an autobio. Each entry is one statement under a fixed section (`basics`, `life`, `personality`, `love`, `intimacy`, `outlook`, `roleplay`), with a status (`current`, `past`, `planned`), a time anchor and the material it cites.
+| `kink` | `love` | `values` | `life` | `world` | `taste` | `friendship` | `geo` |
+|---|---|---|---|---|---|---|---|
+| 0.3 | 0.3 | 0.1 | 0.1 | 0.1 | 0.1 | 0.05 | 0.2 |
 
-The autobio step runs inside the sweeper, after the concept step. Each user who has new material, and has not been updated in the last `AUTOBIO_MIN_INTERVAL_SECS`, gets one model call. A call carries at most `AUTOBIO_MAX_MATERIAL_PER_CALL` pieces of material (default 300), oldest said first. A user with more than that is taken in over consecutive sweeps, one call per sweep without waiting for `AUTOBIO_MIN_INTERVAL_SECS` as long as each reply is read; each call sees the entries the earlier ones wrote, and material that arrives meanwhile waits until the backlog is done. Until then the owner's autobio shows what has been written so far. The call carries their current entries, a batch of the material recorded since their last run — ledger facts with their extraction labels and recurrence, and extracted memories — and the statements they deleted. A fact the engine saw again arrives marked as such, to confirm an entry rather than duplicate it. The model answers with add / revise / retire operations, each checked on its own. Revising retires the old entry and adds a new one that points back, so retired entries are the history. Role-play material is kept in its own section. A request the provider refuses (a 4xx such as moderation), or a reply that cannot be read (cut off, or not the JSON asked for), writes nothing for that user and the step moves on to the next. Each such failure in a row doubles that user's wait, up to 64 times `AUTOBIO_MIN_INTERVAL_SECS`; a reply that is read resets it. The warning carries the reply's length and `finish_reason`: `length` means it was cut off, and a lower `AUTOBIO_MAX_MATERIAL_PER_CALL` is the fix. To retry sooner after changing the model or the limit: `UPDATE pothos.autobio_state SET failures = 0 WHERE user_id = …`; the user is then due on the first sweep after `AUTOBIO_MIN_INTERVAL_SECS` has passed since their last try. A reply that does not arrive whole (it runs past the timeout, or its body cannot be read) counts the same way and also ends the step for that tick, since it may be the endpoint. When the provider is unreachable or turns every request away (401, 402, 429, or a 5xx after two retries), the step stops for that tick and nobody's failure count moves. The user it stopped on waits one `AUTOBIO_MIN_INTERVAL_SECS` like anyone else, backlog or not, so the next sweep starts with someone else.
+`score` is the weighted sum of the seven overlaps and the geo credit, divided by the total of the weights. All eight weights are required, none may be negative, and their sum must be above zero; anything else refuses boot.
 
-- The owner reads it, each entry with the text of the material it cites, with `GET /v1/autobio/{user_id}` and deletes an entry with `DELETE /v1/autobio/{user_id}/entries/{entry_id}`. A deleted entry is gone at once and the model is told never to write it back.
-- An entry whose every source the owner deleted at the engine is retired on the next sweep. One that still has a source stays as written until the model next revises it.
-- To rebuild one user after changing models or prompts: `DELETE FROM pothos.autobio_entries WHERE user_id = … AND retired_reason IS DISTINCT FROM 'vetoed'` and `DELETE FROM pothos.autobio_state WHERE user_id = …`; the next sweep rewrites it from all material.
+**A category at weight 0 is off entirely**: its views are not filed under topics, not scored and not shown to the judge. Use it to keep a kind of view out of matching, such as `kink`, or `world`, which holds political and religious positions. The switch covers views only: the judge still reads the usable memories, whatever they mention. Turning a category off or on does not reliably make cached grades stale: a user's version (see Judge) moves only when the category holds their newest usable row or all their usable views, and a grade stays fresh when neither user's version moved. So once the service runs with the new weights, clear the grades: `DELETE FROM pothos.pair_verdicts`. Pairs are then judged again as candidates requests queue them.
+
+**The daily re-walk.** The engine computes `level` as the stream is read, and a level can move without the view being sent again. So once `VIEWS_REWALK_SECS` (default 86400) has passed since the last complete one, the views step reads the whole stream from the start. A re-walk that fails midway starts over on the next sweep. A view read again unchanged keeps its topics and moves no version. `0` turns the re-walk off.
+
+**The concept step** takes the usable views of pool members that have no decision yet, oldest first, 40 per call and at most `CONCEPT_MAX_PER_TICK` per sweep, and sends them to an OpenAI-compatible model with the whole vocabulary in the prompt. For each view the model gives zero to three topics, reusing a label or coining one; a topic says what the view is about, never which side it takes. New labels are written in `[concepts] label_language` from `pothos.toml` (default `en`).
+
+- Each answer is checked on its own. Labels are stored trimmed and lowercase; one longer than 24 characters or holding a control character is dropped, only the first three are kept, and what is left is the decision. A view the reply leaves out or answers twice waits for the next sweep.
+- A decision without topics means the view takes no part in the score. The judge still reads the view. A view with no decision yet takes no part in the score either.
+- When the provider refuses a batch (a 4xx such as moderation, or a reply without content), or the reply is not the JSON asked for, the batch's views are sent again one by one. A view that is again refused, or whose own reply is not that JSON, is recorded without topics, but only when at least one view of that batch was answered. When views were left to send and none was answered, the model is taken to be failing every request: nothing is recorded and the step ends for that sweep.
+- That last case repeats: the same views head the next sweep, and the views behind their batch wait until one of the batch is answered. The log shows "concept batch refused or unreadable; sending its views one by one" and then "concept step failed; views stay undecided" on every sweep; a single view whose reply is not the JSON asked for is not sent twice, so only the second line appears. The `error` on the second line tells the two apart: "llm answered HTTP …" or "llm reply has no message content" is a refusal, "no view of the batch got a readable answer: …" a reply that is not the JSON asked for. The remedy is the same. Fix the model setting if it is wrong. For a view the model will never file, record the decision by hand; it then takes no part in the score. The log does not name the views. This lists the undecided ones in the order the step takes them, so the stuck batch is at the top; keep only the categories whose weight is above 0:
+
+  ```sql
+  SELECT v.id, v.category, v.statement
+  FROM pothos.view_mirror v
+  JOIN pothos.match_profiles p ON p.user_id = v.user_id AND p.active
+  WHERE v.level IN ('mid', 'high')
+    AND v.category IN ('values', 'love', 'life', 'friendship', 'world', 'kink', 'taste')
+    AND NOT EXISTS (SELECT 1 FROM pothos.view_decisions d WHERE d.view_id = v.id)
+  ORDER BY v.recorded_at, v.id
+  LIMIT 40;
+
+  INSERT INTO pothos.view_decisions (view_id, model) VALUES ('<id>', 'manual');
+  ```
+
+- When the provider is unreachable, runs past the timeout, or turns every request away (401, 402, 408, 429, or a 5xx after two retries), the step ends for that sweep and the views left wait for the next one.
+- A view whose category or statement changes is filed again; a change of level alone keeps its topics. To have a view filed again after changing the model: `DELETE FROM pothos.view_decisions WHERE view_id = …`.
+
+## Shared memories
+
+The judge also reads memories the engine shares across a user's characters. `metadata.domain` decides which, compared without regard to case or surrounding space:
+
+| Stored domain | Read as |
+|---|---|
+| `romance` | `romance`: feelings about and hopes for love |
+| `limit` | `limit`: what must not be done to them, how they want to be addressed |
+| `everyday`, `lifestyle`, `hobby`, `communication`, `technology` | `everyday`: everyday likes and habits |
+| `other` | `other` |
+| anything else, or none | not used |
+
+Memories filed under a person's situation or health are never used: the engine keeps them private and does not export them, and a mirrored row under any such label (`career`, `family`, `health`) falls in the last line of the table. The label alone decides; the text is not inspected. The mapping is the SQL view `pothos.usable_memories`.
 
 ## Judge
 
-`GET /v1/match/candidates/{user_id}` queues the pairs among the top `JUDGE_TOP_K` candidates that lack a fresh grade, provided both users have an autobio. The sweeper's judge step reads both autobios and grades the pair `strong`, `promising`, `unclear` or `poor`. A request the provider refuses drops that pair until a later candidates request queues it again, and the step moves on; when the provider is unreachable or turns every request away, the step stops for that tick, the pairs stay queued, and the pair that failed moves to the back of the queue so it does not head every tick. The grade is cached against both autobio versions, and a later change to either one re-queues the pair on the next request; until it is judged again the old grade stays on the candidate. Candidates carry the grade as `chemistry` and are reordered by it: strong, promising, then unjudged and unclear by score, poor last. Nobody is dropped. Without a model configured nothing is queued and `chemistry` is always `null`. That holds per instance: an instance that serves `/v1/match/candidates` shows `chemistry` only when `LLM_*` is set on it, even one running with `SWEEP_DISABLED=1`.
+`GET /v1/match/candidates/{user_id}` queues the pairs among its top `JUDGE_TOP_K` candidates by score that lack a fresh grade, provided both users have a usable view. The sweeper's judge step takes up to `JUDGE_MAX_PER_TICK` pairs, oldest request first, and grades each `strong`, `promising`, `unclear` or `poor`. One call reads, for each of the two:
 
-The judge's rationale is stored for the maintainers and never returned by the API: it quotes both autobios, and an autobio is for its owner only.
+- all their usable views by category, `high` before `mid`, then the most recently updated first;
+- their usable memories by domain, the newest `JUDGE_MAX_MEMORIES_PER_DOMAIN` of each (default 40).
+
+Views that meet at a topic may agree, complete each other or clash. The score cannot tell; the judge reads the statements and can.
+
+Candidates carry the grade as `chemistry` and are reordered by it: strong, promising, then unjudged and unclear by score, poor last. Without a model configured nothing is queued and `chemistry` is always `null`. That holds per instance: an instance that serves `/v1/match/candidates` shows `chemistry` only when `LLM_*` is set on it, even one running with `SWEEP_DISABLED=1`.
+
+**Versions.** A user's version is the last time a usable view or usable memory of theirs was stored or changed here; a user without a usable view has none. The grade is cached with both versions.
+
+- *Stale*: a usable view or memory stored for the first time, or a view that is usable after its statement or level changed, moves the version. The next candidates request that ranks the pair high enough queues it again, and the old grade stays on the candidate until it is judged again.
+- *Deleted*: when something the judge may have read goes away, every verdict naming that user is deleted, and `chemistry` is `null` until the pair is judged again. That is the case when a confident view is deleted, stops being confident or changes category, and when a usable memory is deleted.
+- *Neither*: cached grades stay as they are, still fresh, after a change of the judge's model (`JUDGE_MODEL`, or `LLM_MODEL` while `JUDGE_MODEL` is unset), `[judge] language` or `JUDGE_MAX_MEMORIES_PER_DOMAIN`. To have pairs judged again under the new setting, run `DELETE FROM pothos.pair_verdicts`.
+
+**Failures.** A request the provider refuses, or a reply without a valid grade and rationale, drops that pair until a later candidates request queues it again, and the step moves on. When the provider is unreachable or turns every request away, the step ends for that sweep; the pairs stay queued, and the one that failed moves to the back so it does not head every sweep.
+
+The judge's rationale is stored for the maintainers and never returned by the API: it quotes both users' views and memories.
 
 ## Run it
 
@@ -58,13 +118,24 @@ cargo run -- migrate
 cargo run -- serve
 ```
 
-`migrate` must run on a direct connection, not through a transaction pooler — it sets `search_path` as a startup parameter so the migrator's bookkeeping table lands in the `pothos` schema.
+`migrate` must run on a direct connection, not through a transaction pooler — it sets `search_path` as a startup parameter so the migrator's bookkeeping table lands in the `pothos` schema. `serve` refuses to start on a database that `migrate` has not brought to this version.
 
 `serve` must connect as the role that owns the `pothos` tables (the one that ran `migrate`): row-level security is enabled with no policies, so any other role sees no rows.
 
-Without both `ENGINE_BASE_URL` and `ENGINE_EXPORT_SECRET` the sweeper stays off; setting only one refuses boot, as does `ENGINE_FACTS_SECRET` without the pair. The service then ranks whatever is already mirrored. `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` work the same way, all or none; the concept, autobio and judge steps run only inside the sweeper. `LLM_EXTRA_BODY`, a JSON object, is merged into every model request for provider-specific fields; `model`, `messages` and `temperature` stay pothos's, and setting it without the three `LLM_*` refuses boot. `AUTOBIO_MODEL` and `JUDGE_MODEL` replace the model name for their step. Each attempt waits up to 300 s for an autobio or judge reply and 60 s for a concept reply.
+The sweeper needs [eros-engine](https://github.com/etherfunlab/eros-engine) **v3.3 or later**. Its streams open with these secrets, at least 32 bytes each; the first is required, the second optional:
 
-The sweeper needs [eros-engine](https://github.com/etherfunlab/eros-engine) **v2.6.4 or later** for the insights export and the two deletion streams, with `INSIGHTS_EXPORT_SECRET` set on the engine (at least 32 bytes) to the same value as `ENGINE_EXPORT_SECRET` here. The facts export is a second credential: `FACTS_EXPORT_SECRET` on the engine, `ENGINE_FACTS_SECRET` here. It is optional — without it (or against an engine that answers 404) the facts step is skipped and autobio runs on the memory material alone, as it does when the memories export is missing the other way around.
+| On the engine | Here | Opens |
+|---|---|---|
+| `INSIGHTS_EXPORT_SECRET` | `ENGINE_EXPORT_SECRET` | memories and the two deletion streams |
+| `VIEWS_EXPORT_SECRET` | `ENGINE_VIEWS_SECRET` | views |
+
+- The engine also needs a `[tasks.view_extraction]` section in its model config. Without it every exported `level` is `null` and no view is used.
+- Without `ENGINE_VIEWS_SECRET` the views step is skipped, and with no views mirrored every score is geography alone.
+- An engine without `VIEWS_EXPORT_SECRET` answers 404 on the views stream, or 403 when it has a master secret set. A wrong secret is a 403 too.
+
+Without both `ENGINE_BASE_URL` and `ENGINE_EXPORT_SECRET` the sweeper stays off; setting only one refuses boot, as does `ENGINE_VIEWS_SECRET` without the pair. The service then ranks whatever is already mirrored.
+
+`LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` work the same way, all or none; the concept and judge steps run only inside the sweeper. Without a model no view is filed under a topic, so every score is geography alone even with all views mirrored; only topics filed earlier, while a model was set, still count. What the two steps send includes sexual preferences and political and religious positions, so choose the provider accordingly. `LLM_EXTRA_BODY`, a JSON object, is merged into every model request for provider-specific fields; `model`, `messages` and `temperature` stay pothos's, and setting it without the three `LLM_*` refuses boot. `JUDGE_MODEL` replaces the model name for the judge. Each attempt waits up to 300 s for a judge reply and 60 s for a concept reply; a 5xx or a timeout is retried at most twice.
 
 ### Container image
 
@@ -74,17 +145,55 @@ Each `v*` tag publishes `ghcr.io/etherfunlab/pothos-heart:<version>` (and `:late
 - Run one instance with the sweeper on. A platform that stops idle machines also stops the sweeper, so keep that instance running.
 - `GET /healthz` is the health check.
 
+## Upgrading from 0.7
+
+Migration `0007` cannot be undone, and 0.7 does not run against a migrated database. Going back means restoring a backup. Do steps 1 to 3 before `migrate`: it reads only `DATABASE_URL`, so it commits `0007` even where `serve` then refuses to boot on a 0.7 `pothos.toml`.
+
+Stop every 0.7 instance before 0.8 sweeps the same database. 0.7 skips `view` tombstones but still moves the row-deletion cursor, which both versions share, past them, so a view deleted at the engine could stay mirrored here.
+
+1. **Export what you want to keep.** `0007` drops the tables behind autobio (`autobio_entries`, `autobio_state` and the three `autobio_*_sources`), the facts mirror (`fact_mirror`, `fact_cursor`) and the insights mirror (`insight_mirror`, `sync_cursor`, `observed_phrases`, `phrase_decisions`, `phrase_concepts`). It also empties the concept vocabulary, the verdicts and the judge queue. `match_profiles` and `memory_mirror` stay as they are.
+2. **Rewrite `pothos.toml`.** `[weights]` takes the seven categories and `geo`, all required, in place of `interests`, `personality_traits` and `geo`; a 0.7 file refuses boot. `[judge] language` replaces `[autobio] language`, which is ignored.
+3. **Set `ENGINE_VIEWS_SECRET`**, at least 32 bytes. `ENGINE_FACTS_SECRET`, `AUTOBIO_MAX_PER_TICK`, `AUTOBIO_MIN_INTERVAL_SECS`, `AUTOBIO_MAX_MATERIAL_PER_CALL` and `AUTOBIO_MODEL` are no longer read and can be removed. Set `LLM_*` if it is not set: 0.7 compared phrases literally without a model, while 0.8 scores on geography alone without one.
+4. **Run `migrate`, then `serve`.**
+5. **Upgrade the engine to v3.3**, before or after this service. An older engine answers 404 on the views stream, and scores are geography alone until it is upgraded. The engine needs two settings:
+   - `VIEWS_EXPORT_SECRET`, at least 32 bytes and equal to `ENGINE_VIEWS_SECRET` here.
+   - A `[tasks.view_extraction]` section in its model config. Without it every exported `level` is `null` and no view is used. When the section is added after the views were mirrored, their levels arrive with the next re-walk; `UPDATE pothos.view_cursor SET full_walk_at = NULL` makes the next sweep a re-walk. Neither happens with `VIEWS_REWALK_SECS=0`.
+6. **Change the callers.**
+   - `GET /v1/autobio/{user_id}` and `DELETE /v1/autobio/{user_id}/entries/{entry_id}` are gone.
+   - In a candidate, `shared_concepts` (labels by category) replaces `shared_interests` and `shared_traits`, and `scores` has the seven categories and `geo`.
+   - `reason` is `"no_views_yet"` instead of `"no_insights_yet"`, and the candidate list is no longer empty with it.
+   - Deal-breakers no longer exclude anyone; a conflict shows as the judge's `poor`.
+
+`chemistry` is `null` for every pair at first; pairs are queued again by candidates requests once both users have a usable view.
+
+**Check that it worked.** At boot the log says "mirror sweeper on" with `views=true models=true`. The first sweep that finds views logs "views sweep" with `rows=…`, and, once a pool member has a usable view, "concept step" with `decided=…`. "judge step" follows after candidates requests have queued pairs. A step with nothing to do logs at debug level only. These warnings point at what to correct:
+
+| Warning | Meaning |
+|---|---|
+| "ENGINE_VIEWS_SECRET is not set: views are not read, and with none mirrored scores are geography only" | At boot: step 3 was missed. |
+| "the engine has no views export: is it v3.3 or later, with VIEWS_EXPORT_SECRET set?" | The views stream answered 404. |
+| "the views export refused the secret; skipped" | The views stream answered 403: `VIEWS_EXPORT_SECRET` differs from `ENGINE_VIEWS_SECRET`, or is not set on an engine that has a master secret. |
+| "no mirrored view has a level, so none is usable; the engine computes levels only with a [tasks.view_extraction] section in its model config" | The views arrive, but the engine has no such section. |
+| "the engine turned the … stream away; check that ENGINE_BASE_URL is the engine, that the engine is v3.3 or later, and that INSIGHTS_EXPORT_SECRET is set there and equals ENGINE_EXPORT_SECRET here" | The `erasure`, `row-deletion` or `memories` stream answered 403 or 404. |
+| "a deletion stream failed; the model steps are skipped this sweep" | The erasure or the row-deletion stream could not be read; the warning about that stream says why. No view is filed and no pair judged until both can be read. |
+
+This counts the mirrored views by level; only `mid` and `high` can be used:
+
+```sql
+SELECT level, count(*) FROM pothos.view_mirror GROUP BY 1;
+```
+
+**If it goes wrong**, `SWEEP_DISABLED=1` holds the service where it is: nothing is mirrored and nothing is sent to a model, while the API goes on answering from what is stored. Profile calls still write, and with `LLM_*` set candidates requests still write `judge_queue`.
+
 ## API
 
 Every `/v1/*` call needs `x-pothos-caller-secret: <POTHOS_CALLER_SECRET>`. This is a service-to-service API: end users never call it, and their identity system is not this service's business.
 
 ```
-PUT    /v1/profiles/{user_id}                      push hard attributes (creates pool membership)
-DELETE /v1/profiles/{user_id}                      leave the pool
-GET    /v1/match/candidates/{user_id}              ranked candidates, limit clamped to 1..=100 (default 20)
-GET    /v1/autobio/{user_id}                       the user's current autobio, by section
-DELETE /v1/autobio/{user_id}/entries/{entry_id}    delete one entry
-GET    /healthz                                    public
+PUT    /v1/profiles/{user_id}            push hard attributes (creates pool membership)
+DELETE /v1/profiles/{user_id}            leave the pool
+GET    /v1/match/candidates/{user_id}    ranked candidates, limit clamped to 1..=100 (default 20)
+GET    /healthz                          public
 ```
 
 `PUT /v1/profiles/{user_id}` body:
@@ -97,11 +206,7 @@ GET    /healthz                                    public
 
 `seeking_genders` is already expanded by the caller — this service never maps an orientation label to genders; that is a cultural and product decision, not an engine's. `gender` and `seeking_genders` are case-insensitive labels, stored lowercase. `age_min` / `age_max` are the user's own age window for candidates, applied both ways in the hard filter; either side may stand alone, each must be within 1–130 and `age_min` must not exceed `age_max` (400 otherwise). PUT replaces every field: an omitted optional field becomes null and an omitted `active` resets to `true`. Unknown keys are rejected (400).
 
-`active: false` keeps the row but takes the user out of the pool: they drop out of everyone's candidates and get `404 not_in_pool` from `/v1/match/candidates`. `DELETE` of a non-member is also `404 not_in_pool`.
-
-**Data lifecycle.** `DELETE /v1/profiles/{user_id}` removes the hard attributes, the user's autobio and its state, and every verdict or queued pair naming them; the mirrored engine data stays. The engine's deletion stream covers the other half: when the engine erases a user (`POST /svc/v1/users/{user_id}/erase` there), the sweeper drops their `insight_mirror`, `observed_phrases`, `memory_mirror` and `fact_mirror` rows and everything derived from them — autobio entries (deleted ones included), autobio state, verdicts and queued pairs — while the `match_profiles` row, being the product layer's, stays. So a product layer deleting an account calls both: the engine's erase endpoint and `DELETE /v1/profiles/{user_id}` here, in either order. A user who joins again gets an autobio written from whatever material the mirrors still hold.
-
-Deleting a single memory or fact happens at the engine, which has the owner routes for it; this service takes no delete of its own and follows within one sweep. The mirrored row goes, an autobio entry left without any source is retired, and every verdict naming a user who lost an entry is deleted, so `chemistry` is `null` for their pairs until they are judged again. What such a delete does not reach here: a phrase the engine once exported stays in `observed_phrases` and keeps counting toward the soft score; the statement of a retired entry stays stored, unserved; an entry that also rests on other material keeps its wording, and so do verdicts that read it; and a memory the engine lost with a hard-deleted session is never announced. A user's erasure removes all of these. Both steps check pool membership again right before each model call, so a user who has already left is not sent to the model. An autobio or judge write for a user who leaves while the model is answering is discarded: both check pool membership under a row lock in the same transaction, so that leave leaves nothing behind. Queueing a pair takes the same lock on both profile rows, so a candidates request that races a leave cannot queue a pair naming the user who left. Concept decisions are keyed by phrase text, shared by everyone who wrote it, and keep that text after one user's rows are gone.
+`active: false` keeps the row but takes the user out of the pool: they drop out of everyone's candidates and get `404 not_in_pool` from `/v1/match/candidates`. `DELETE` of a user with no profile row is also `404 not_in_pool`.
 
 `GET /v1/match/candidates/{user_id}` response:
 
@@ -110,23 +215,43 @@ Deleting a single memory or fact happens at the engine, which has the owner rout
   "user_id": "…",
   "reason": null,
   "candidates": [
-    { "user_id": "…", "score": 0.85,
-      "scores": { "interests": 1.0, "personality_traits": 0.5, "geo": 1.0 },
-      "shared_interests": ["hiking", "jazz"], "shared_traits": ["calm"], "geo_match": "city",
+    { "user_id": "…", "score": 0.52,
+      "scores": { "values": 0.0, "love": 0.5, "life": 0.0, "friendship": 0.0,
+                  "world": 0.0, "kink": 1.0, "taste": 0.0, "geo": 1.0 },
+      "shared_concepts": { "kink": ["power exchange", "praise"], "love": ["marriage"] },
+      "geo_match": "city",
       "chemistry": "promising" }
   ]
 }
 ```
 
-`shared_interests` / `shared_traits` are concept labels, not either person's own words. `chemistry` is the judge's grade, `null` until judged. `reason` is `"no_insights_yet"` (with an empty list) when the user is in the pool but the engine has not produced a profile for them yet. A user who was never pushed is `404 not_in_pool`.
+- `shared_concepts` says both users have a view on these topics; it does not say they agree. Labels can be sexual; whether to show them is the product layer's call. They are topic labels, not either person's own words, and a category with nothing shared is left out.
+- `scores` always lists the seven categories and `geo`; a category that is off is 0.
+- `geo_match` is the finest level that matches (`city`, `region` or `country`), `null` when the countries differ or one is unknown.
+- `chemistry` is the judge's grade, `null` until judged.
+- `reason` is `"no_views_yet"` when the user has no usable view yet. The candidates are still there, scored on geography alone.
+- The list is cut to `limit` by score and then reordered by grade. A `limit` below `JUDGE_TOP_K` queues only the pairs it returns.
+- A user who was never pushed, or is `active: false`, is `404 not_in_pool`.
 
-`GET /v1/autobio/{user_id}` lists `sections` in the order given under Autobio, empty ones left out; each entry carries `id`, `statement`, `status`, `as_of` (the time its latest source was first said) and `sources`, newest first. A source has `kind` (`fact` or `memory` from the engine, or `phrase` on entries written before v0.4), `id` (the engine's uuid, or this service's row id for a phrase), `content` and `said_at` (when it was first said); a fact also has `last_said_at`, `occurrences`, `domain` and `roleplay`. A row the engine deleted leaves the list on the next sweep. `updated_at` is the autobio's version, and `reason` is `"no_autobio_yet"` while no entry stands. Any `match_profiles` row may read it, `active: false` included, so a user can preview it before joining; no row is `404 not_in_pool`. An entry that is not the user's, or no longer current, is `404 entry_not_found`. An autobio is for its owner only: making sure the caller is the owner is the product layer's job.
+The OpenAPI document: `cargo run -- print-openapi`.
 
-Weights and the language settings live in `pothos.toml`. The OpenAPI document: `cargo run -- print-openapi`.
+## Data lifecycle
+
+**When deletions at the engine arrive.** They are applied at the start of each sweep. A sweep lasts as long as its model steps, and the next one starts `SWEEP_INTERVAL_SECS` after it ends, so "the next sweep" below can be that far away, and a model step already running can still read what was deleted meanwhile. When either deletion stream fails, that sweep skips its model steps.
+
+**Leaving the pool.** `DELETE /v1/profiles/{user_id}` removes the hard attributes, every verdict and queued pair naming the user, and the topic decisions of their views. The mirrored engine data stays; a user who joins again has their views filed again on the next sweeps. `active: false` deletes nothing: the user's data stops going to the model, a queued pair naming them is dropped when its turn comes, and everything is used again once they are back.
+
+**Erasure.** When the engine erases a user (`POST /svc/v1/users/{user_id}/erase` there), the next sweep drops their mirrored views with the topic decisions, their mirrored memories, and every verdict and queued pair naming them. The `match_profiles` row, being the product layer's, stays. So a product layer deleting an account calls both: the engine's erase endpoint and `DELETE /v1/profiles/{user_id}` here, in either order.
+
+**Single rows.** A view or memory is deleted at the engine, which has the owner routes for it; this service takes no delete of its own and follows on the next sweep. The mirrored row goes, a view's topics with it, and its id is kept so a changes page that arrives late cannot bring it back. If the row was a confident view or a usable memory, every verdict naming its owner is deleted; queued pairs stay. A tombstone whose `kind` is neither `view` nor `memory` is skipped.
+
+**What these do not reach.** A topic label coined from someone's view stays in the vocabulary, which goes with every concept call; it names a topic, not the view it came from. A memory the engine lost with a hard-deleted session is never announced and stays mirrored until the user is erased.
+
+**Races.** Pool membership is checked right before each model call; a call that is retried resends the same text. Whatever a model answers about a user who has left meanwhile is discarded: topic decisions and verdicts are written only while the users concerned are in the pool, under a lock on their profile rows in the same transaction. Queueing a pair takes the same lock, so a candidates request that races a leave cannot queue a pair naming the user who left.
 
 ## Configuration
 
-See [`.env.example`](.env.example): the `AUTOBIO_*` and `JUDGE_*` settings are there beside `CONCEPT_MAX_PER_TICK`; `AUTOBIO_MAX_PER_TICK=0` or `JUDGE_MAX_PER_TICK=0` turns that step off. `POTHOS_CALLER_SECRET` must be at least 32 bytes; a shorter one refuses boot. `pothos.toml` holds the weights, `[concepts] label_language` and `[autobio] language` (the language of autobio entries and judge rationales, default `en`).
+Environment variables are listed in [`.env.example`](.env.example). `POTHOS_CALLER_SECRET` must be at least 32 bytes; a shorter one refuses boot. `JUDGE_MAX_PER_TICK=0` turns the judge step off; with `LLM_*` set, candidates requests still queue pairs, and cached grades still show and reorder the list. `pothos.toml` holds the weights, the geo credits, `[concepts] label_language` and `[judge] language` (the language of the judge's rationale, default `en`).
 
 ## Development
 

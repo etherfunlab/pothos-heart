@@ -10,10 +10,10 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use crate::db::verdicts::Grade;
-use crate::db::{autobio, candidates, mirror, profiles, verdicts};
+use crate::db::verdicts::{self, Grade};
+use crate::db::{candidates, profiles};
 use crate::error::{AppError, ErrorBody};
-use crate::scoring::{self, Geo, Scored, Side};
+use crate::scoring::{self, Geo, Scored, Side, Topics};
 use crate::state::AppState;
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -35,26 +35,31 @@ pub struct Candidate {
     pub user_id: Uuid,
     #[serde(flatten)]
     pub scored: Scored,
-    /// The judge's grade for this pair, read from both autobios: `strong`,
-    /// `promising`, `unclear` or `poor`; `null` until judged. A grade is
-    /// shown while a newer one is pending.
+    /// The judge's grade for this pair, read from each user's views and
+    /// memories: `strong`, `promising`, `unclear` or `poor`; `null` until
+    /// judged. A grade is shown while a newer one is pending.
     pub chemistry: Option<Grade>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct CandidatesResponse {
     pub user_id: Uuid,
-    /// `no_insights_yet` when the user is in the pool but the engine has not
-    /// produced a profile for them yet — a normal state, not an error.
+    /// `no_views_yet` when the user is in the pool but has no usable view yet;
+    /// candidates are then ranked by geography alone.
     pub reason: Option<&'static str>,
     pub candidates: Vec<Candidate>,
 }
 
-/// Ranked candidates for one user, with the shared concepts as the reason.
+/// Ranked candidates for one user. The score is the weighted overlap of the
+/// topics both users' views fall under, per category, plus geography;
+/// `shared_concepts` lists those topics. A shared topic means both have a view
+/// on it, not that they hold the same view.
+///
 /// With a model configured, each candidate also carries the judge's grade when
 /// there is one, the list is reordered by it, and the pairs among the top
-/// `JUDGE_TOP_K` candidates without a fresh grade are queued for the judge.
-/// A user with no profile row, or an inactive one, is not in the pool (404).
+/// `JUDGE_TOP_K` scores without a grade up to date are queued for the judge,
+/// provided both users have a usable view. A user with no profile row, or an
+/// inactive one, is not in the pool (404).
 #[utoipa::path(
     get,
     path = "/v1/match/candidates/{user_id}",
@@ -81,18 +86,16 @@ async fn get_candidates(
         .await?
         .filter(|p| p.active)
         .ok_or(AppError::NotInPool)?;
-    if !mirror::exists(&state.pool, user_id).await? {
-        return Ok(Json(CandidatesResponse {
-            user_id,
-            reason: Some("no_insights_yet"),
-            candidates: Vec::new(),
-        }));
-    }
-    let mine = candidates::concept_sets(&state.pool, user_id).await?;
+    let open = state.weights.open_categories();
+    let rows = candidates::hard_filtered(&state.pool, user_id).await?;
+    let mut users: Vec<Uuid> = rows.iter().map(|c| c.user_id).collect();
+    users.push(user_id);
+    let topics = candidates::topics(&state.pool, &users, &open).await?;
+    let no_topics = Topics::new();
+    let topics_of = |user: Uuid| topics.get(&user).unwrap_or(&no_topics);
 
     let me = Side {
-        interests: &mine.interests,
-        traits: &mine.personality_traits,
+        topics: topics_of(user_id),
         geo: Geo {
             country: me_profile.country.as_deref(),
             region: me_profile.region.as_deref(),
@@ -100,13 +103,11 @@ async fn get_candidates(
         },
     };
 
-    let rows = candidates::hard_filtered(&state.pool, user_id).await?;
     let mut ranked: Vec<Candidate> = rows
         .iter()
         .map(|c| {
             let other = Side {
-                interests: &c.interests,
-                traits: &c.personality_traits,
+                topics: topics_of(c.user_id),
                 geo: Geo {
                     country: c.country.as_deref(),
                     region: c.region.as_deref(),
@@ -129,20 +130,21 @@ async fn get_candidates(
     });
     ranked.truncate(limit);
 
-    // The judge is part of the model steps: with no model configured the
-    // heuristic order stands and every `chemistry` stays null.
+    let ids: Vec<Uuid> = ranked.iter().map(|c| c.user_id).collect();
+    let mut users = ids.clone();
+    users.push(user_id);
+    let versions = verdicts::versions(&state.pool, &users, &open).await?;
+
+    // The judge is part of the model steps: with no model configured the score
+    // order stands and every `chemistry` stays null.
     if state.config.llm.is_some() {
-        let ids: Vec<Uuid> = ranked.iter().map(|c| c.user_id).collect();
-        let graded = verdicts::for_candidates(&state.pool, user_id, &ids).await?;
-        let mut users = ids.clone();
-        users.push(user_id);
-        let with_autobio = autobio::versions(&state.pool, &users).await?;
-        if with_autobio.contains_key(&user_id) {
+        let graded = verdicts::for_candidates(&state.pool, user_id, &ids, &versions).await?;
+        if versions.contains_key(&user_id) {
             let due: Vec<Uuid> = ids
                 .iter()
                 .take(state.config.judge_top_k)
                 .filter(|id| {
-                    with_autobio.contains_key(*id) && !graded.get(*id).is_some_and(|v| v.fresh)
+                    versions.contains_key(*id) && !graded.get(*id).is_some_and(|v| v.fresh)
                 })
                 .copied()
                 .collect();
@@ -162,7 +164,7 @@ async fn get_candidates(
 
     Ok(Json(CandidatesResponse {
         user_id,
-        reason: None,
+        reason: (!versions.contains_key(&user_id)).then_some("no_views_yet"),
         candidates: ranked,
     }))
 }
@@ -173,21 +175,28 @@ pub fn router() -> OpenApiRouter<AppState> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::body::{to_bytes, Body};
     use axum::http::{Request, StatusCode};
-    use chrono::Utc;
     use sqlx::PgPool;
     use tower::ServiceExt;
     use uuid::Uuid;
 
     use crate::auth::CALLER_SECRET_HEADER;
-    use crate::db::mirror::{self, MirrorRow};
+    use crate::config::{Config, Weights};
     use crate::db::profiles::{self, ProfileWrite};
+    use crate::db::testkit;
+    use crate::db::verdicts::{self, pair, Grade};
     use crate::routes::build_app;
-    use crate::state::{test_state, TEST_SECRET};
+    use crate::state::{test_state, test_state_with_llm, AppState, TEST_SECRET};
 
     async fn get(pool: PgPool, uri: &str) -> (StatusCode, serde_json::Value) {
-        let res = build_app(test_state(pool))
+        get_from(test_state(pool), uri).await
+    }
+
+    async fn get_from(state: AppState, uri: &str) -> (StatusCode, serde_json::Value) {
+        let res = build_app(state)
             .oneshot(
                 Request::get(uri)
                     .header(CALLER_SECRET_HEADER, TEST_SECRET)
@@ -247,19 +256,10 @@ mod tests {
         profile_with(pool, gender, seeking, city, true).await
     }
 
-    async fn mirror(pool: &PgPool, id: Uuid, interests: &[&str], traits: &[&str]) {
-        mirror::upsert_one(
-            pool,
-            &MirrorRow {
-                user_id: id,
-                interests: interests.iter().map(|s| s.to_string()).collect(),
-                personality_traits: traits.iter().map(|s| s.to_string()).collect(),
-                deal_breakers: vec![],
-                engine_updated_at: Utc::now(),
-            },
-        )
-        .await
-        .unwrap();
+    /// A usable view of `user`, filed under `concepts`.
+    async fn filed_view(pool: &PgPool, user: Uuid, category: &str, concepts: &[&str]) {
+        let id = testkit::view(pool, user, category, "s", Some("mid")).await;
+        testkit::decide(pool, id, concepts).await;
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -288,9 +288,7 @@ mod tests {
         // The row exists and a compatible candidate is waiting, so only the
         // `active = false` check can produce the 404.
         let me = profile_with(&pool, "f", &["m"], None, false).await;
-        mirror(&pool, me, &["jazz"], &["calm"]).await;
-        let him = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, him, &["jazz"], &["calm"]).await;
+        let _him = profile(&pool, "m", &["f"], None).await;
 
         let (status, body) = get(pool, &format!("/v1/match/candidates/{me}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -298,64 +296,166 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn in_pool_without_insights_is_200_empty_with_reason(pool: PgPool) {
-        let me = profile(&pool, "f", &["m"], None).await;
-        let _him = profile(&pool, "m", &["f"], None).await;
+    async fn a_requester_without_usable_views_gets_no_views_yet_and_still_gets_candidates(
+        pool: PgPool,
+    ) {
+        let me = profile(&pool, "f", &["m"], Some("Singapore")).await;
+        let best = profile(&pool, "m", &["f"], Some("Singapore")).await;
+        // Two candidates with identical inputs, hence identical scores, below
+        // `best`; only the id tie-break orders them.
+        let mut tied = [
+            profile(&pool, "m", &["f"], None).await,
+            profile(&pool, "m", &["f"], None).await,
+        ];
+        tied.sort();
+        let _wrong_gender = profile(&pool, "f", &["m"], Some("Singapore")).await;
+        testkit::view(&pool, me, "love", "s", Some("low")).await;
+        filed_view(&pool, tied[0], "love", &["marriage"]).await;
+
         let (status, body) = get(pool, &format!("/v1/match/candidates/{me}")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["reason"], "no_insights_yet");
-        assert_eq!(body["candidates"].as_array().unwrap().len(), 0);
+        assert_eq!(body["user_id"], me.to_string());
+        assert_eq!(body["reason"], "no_views_yet");
+        let c = body["candidates"].as_array().unwrap();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0]["user_id"], best.to_string());
+        assert_eq!(c[1]["user_id"], tied[0].to_string(), "tie: lower id first");
+        assert_eq!(c[2]["user_id"], tied[1].to_string(), "tie: lower id first");
+        assert_eq!(c[1]["score"], c[2]["score"]);
+        assert!(c[0]["score"].as_f64().unwrap() > c[1]["score"].as_f64().unwrap());
+
+        // City match on geo alone: 0.2 * 1.0 / 1.25.
+        assert!((c[0]["score"].as_f64().unwrap() - 0.16).abs() < 1e-9);
+        assert_eq!(c[0]["geo_match"], "city");
+        assert_eq!(c[1]["geo_match"], "country");
+        assert_eq!(
+            c[0]["scores"],
+            serde_json::json!({
+                "values": 0.0, "love": 0.0, "life": 0.0, "friendship": 0.0,
+                "world": 0.0, "kink": 0.0, "taste": 0.0, "geo": 1.0
+            })
+        );
+        assert_eq!(c[0]["shared_concepts"], serde_json::json!({}));
+        assert!(c[0]["chemistry"].is_null());
+        let mut keys: Vec<&str> = c[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "chemistry",
+                "geo_match",
+                "score",
+                "scores",
+                "shared_concepts",
+                "user_id"
+            ]
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn ranks_by_score_and_explains(pool: PgPool) {
+    async fn a_candidate_carries_scores_for_all_eight_and_the_shared_concepts_by_category(
+        pool: PgPool,
+    ) {
         let me = profile(&pool, "f", &["m"], Some("Singapore")).await;
-        mirror(&pool, me, &["jazz", "hiking", "tea"], &["calm"]).await;
-        let best = profile(&pool, "m", &["f"], Some("Singapore")).await;
-        mirror(&pool, best, &["Jazz", "hiking"], &["calm"]).await;
-        let meh = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, meh, &["chess"], &["loud"]).await;
-        // Two candidates with identical inputs, hence identical scores, between
-        // `best` and `meh`; only the id tie-break orders them.
-        let mut tied = Vec::new();
-        for _ in 0..2 {
-            let id = profile(&pool, "m", &["f"], None).await;
-            mirror(&pool, id, &["tea"], &["calm"]).await;
-            tied.push(id);
-        }
-        tied.sort();
-        let _wrong_gender = profile(&pool, "f", &["m"], Some("Singapore")).await;
+        let him = profile(&pool, "m", &["f"], Some("Singapore")).await;
+        // The same city and no topics.
+        let plain = profile(&pool, "m", &["f"], Some("Singapore")).await;
+        filed_view(&pool, me, "love", &["marriage", "trust"]).await;
+        filed_view(&pool, me, "kink", &["power exchange", "bondage"]).await;
+        filed_view(&pool, him, "love", &["marriage", "children"]).await;
+        filed_view(&pool, him, "kink", &["bondage"]).await;
+        filed_view(&pool, him, "kink", &["power exchange"]).await;
 
         let (status, body) = get(pool, &format!("/v1/match/candidates/{me}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body["reason"].is_null());
-        let c = body["candidates"].as_array().unwrap();
-        assert_eq!(c.len(), 4);
-        assert_eq!(c[0]["user_id"], best.to_string());
-        assert_eq!(c[1]["user_id"], tied[0].to_string(), "tie: lower id first");
-        assert_eq!(c[2]["user_id"], tied[1].to_string(), "tie: lower id first");
-        assert_eq!(c[3]["user_id"], meh.to_string());
-        assert_eq!(c[1]["score"], c[2]["score"]);
-        assert!(c[0]["score"].as_f64().unwrap() > c[1]["score"].as_f64().unwrap());
-        assert!(c[2]["score"].as_f64().unwrap() > c[3]["score"].as_f64().unwrap());
+        let mut first = body["candidates"][0].clone();
+        assert_eq!(body["candidates"][1]["user_id"], plain.to_string());
+        // (0.3 * 0.5 + 0.3 * 1.0 + 0.2 * 1.0) / 1.25
+        let score = first.as_object_mut().unwrap().remove("score").unwrap();
+        assert!((score.as_f64().unwrap() - 0.52).abs() < 1e-9, "{score}");
         assert_eq!(
-            c[0]["shared_interests"],
-            serde_json::json!(["hiking", "jazz"])
+            first,
+            serde_json::json!({
+                "user_id": him,
+                "scores": {
+                    "values": 0.0, "love": 0.5, "life": 0.0, "friendship": 0.0,
+                    "world": 0.0, "kink": 1.0, "taste": 0.0, "geo": 1.0
+                },
+                "shared_concepts": {
+                    "love": ["marriage"], "kink": ["bondage", "power exchange"]
+                },
+                "geo_match": "city",
+                "chemistry": null
+            })
         );
-        assert_eq!(c[0]["shared_traits"], serde_json::json!(["calm"]));
-        assert_eq!(c[0]["geo_match"], "city");
-        assert_eq!(c[0]["scores"]["interests"], 1.0);
-        assert_eq!(c[3]["geo_match"], "country");
-        assert_eq!(c[3]["scores"]["interests"], 0.0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn shared_concepts_lists_only_categories_with_overlap(pool: PgPool) {
+        let me = profile(&pool, "f", &["m"], None).await;
+        let him = profile(&pool, "m", &["f"], None).await;
+        filed_view(&pool, me, "love", &["marriage"]).await;
+        filed_view(&pool, him, "love", &["marriage"]).await;
+        // Both have a taste, not the same one; "trust" is in two categories.
+        filed_view(&pool, me, "taste", &["jazz"]).await;
+        filed_view(&pool, him, "taste", &["opera"]).await;
+        filed_view(&pool, me, "values", &["trust"]).await;
+        filed_view(&pool, him, "friendship", &["trust"]).await;
+
+        let (_, body) = get(pool, &format!("/v1/match/candidates/{me}")).await;
+        assert_eq!(
+            body["candidates"][0]["shared_concepts"],
+            serde_json::json!({ "love": ["marriage"] })
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_requester_with_a_usable_view_has_no_reason(pool: PgPool) {
+        let me = profile(&pool, "f", &["m"], None).await;
+        let _him = profile(&pool, "m", &["f"], None).await;
+        testkit::view(&pool, me, "love", "undecided", Some("mid")).await;
+
+        let (status, body) = get(pool, &format!("/v1/match/candidates/{me}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["reason"].is_null());
+        assert_eq!(body["candidates"].as_array().unwrap().len(), 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn with_every_category_closed_everyone_gets_no_views_yet(pool: PgPool) {
+        let me = profile(&pool, "f", &["m"], Some("Singapore")).await;
+        let him = profile(&pool, "m", &["f"], Some("Singapore")).await;
+        for user in [me, him] {
+            filed_view(&pool, user, "love", &["marriage"]).await;
+        }
+        let mut state = test_state(pool);
+        state.weights = Arc::new(Weights {
+            categories: [0.0; 7],
+            ..Weights::default()
+        });
+
+        for user in [me, him] {
+            let (status, body) =
+                get_from(state.clone(), &format!("/v1/match/candidates/{user}")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["reason"], "no_views_yet");
+            let c = &body["candidates"][0];
+            assert_eq!(c["score"], 1.0, "geo alone");
+            assert_eq!(c["shared_concepts"], serde_json::json!({}));
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn limit_is_clamped_to_1_100(pool: PgPool) {
         let me = profile(&pool, "f", &["m"], None).await;
-        mirror(&pool, me, &["jazz"], &[]).await;
         for _ in 0..3 {
-            let him = profile(&pool, "m", &["f"], None).await;
-            mirror(&pool, him, &["jazz"], &[]).await;
+            profile(&pool, "m", &["f"], None).await;
         }
         for bad in ["0", "-1"] {
             let (status, body) = get(
@@ -384,16 +484,13 @@ mod tests {
     #[sqlx::test(migrations = "./migrations")]
     async fn limit_one_returns_the_best_candidate_not_the_lowest_id(pool: PgPool) {
         let me = profile(&pool, "f", &["m"], Some("Singapore")).await;
-        mirror(&pool, me, &["jazz", "hiking"], &["calm"]).await;
         // SQL returns candidates by id ascending, so the best one must sit
         // on the higher id for the test to see ranking rather than SQL order.
         let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
         ids.sort();
         let [low, high] = ids;
         profile_as(&pool, high, "m", &["f"], Some("Singapore"), true).await;
-        mirror(&pool, high, &["jazz", "hiking"], &["calm"]).await;
         profile_as(&pool, low, "m", &["f"], None, true).await;
-        mirror(&pool, low, &["chess"], &["loud"]).await;
 
         let (status, body) = get(pool, &format!("/v1/match/candidates/{me}?limit=1")).await;
         assert_eq!(status, StatusCode::OK);
@@ -430,236 +527,156 @@ mod tests {
         assert_eq!(body["error"], "forbidden");
     }
 
-    async fn get_with(state: crate::state::AppState, uri: &str) -> serde_json::Value {
-        let res = build_app(state)
-            .oneshot(
-                Request::get(uri)
-                    .header(CALLER_SECRET_HEADER, TEST_SECRET)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+    /// The candidates of `me` from an instance with a model configured.
+    async fn candidates_with_model(pool: &PgPool, me: Uuid) -> Vec<serde_json::Value> {
+        let uri = format!("/v1/match/candidates/{me}");
+        let (status, body) = get_from(test_state_with_llm(pool.clone()), &uri).await;
+        assert_eq!(status, StatusCode::OK);
+        body["candidates"].as_array().unwrap().clone()
     }
 
-    async fn judged(pool: &PgPool, me: Uuid, other: Uuid, grade: crate::db::verdicts::Grade) {
-        use crate::db::{autobio, verdicts};
-        let v = autobio::versions(pool, &[me, other]).await.unwrap();
-        let (lo, hi) = verdicts::pair(me, other);
-        assert!(
-            verdicts::store(pool, lo, hi, v[&lo], v[&hi], grade, "r", "m")
-                .await
-                .unwrap()
-        );
+    fn ids(candidates: &[serde_json::Value]) -> Vec<Uuid> {
+        candidates
+            .iter()
+            .map(|c| c["user_id"].as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// A verdict for the pair, at both users' current versions.
+    async fn judged(pool: &PgPool, me: Uuid, other: Uuid, grade: Grade) {
+        let open = Weights::default().open_categories();
+        let v = verdicts::versions(pool, &[me, other], &open).await.unwrap();
+        let (lo, hi) = pair(me, other);
+        let stored = verdicts::store(pool, lo, hi, v[&lo], v[&hi], grade, "the rationale", "m")
+            .await
+            .unwrap();
+        assert!(stored);
     }
 
     async fn queued(pool: &PgPool) -> Vec<(Uuid, Uuid)> {
-        crate::db::verdicts::take(pool, 100).await.unwrap()
+        let mut pairs = verdicts::take(pool, 100).await.unwrap();
+        pairs.sort();
+        pairs
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn chemistry_reranks_the_list_and_never_carries_the_rationale(pool: PgPool) {
-        use crate::db::autobio::tests::entry;
-        use crate::db::verdicts::Grade;
+    async fn the_top_k_pairs_with_usable_views_on_both_sides_are_queued(pool: PgPool) {
         let me = profile(&pool, "f", &["m"], None).await;
-        mirror(&pool, me, &["a", "b", "c", "d"], &[]).await;
-        // Same-size sets, so the overlap coefficient (|A∩B| / min) orders
-        // them: best 4/4 > mid 2/4 > low 1/4 > lowest 0/4.
-        let best = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, best, &["a", "b", "c", "d"], &[]).await;
-        let mid = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, mid, &["a", "b", "x", "y"], &[]).await;
-        let low = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, low, &["a", "x", "y", "z"], &[]).await;
-        let lowest = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, lowest, &["w", "x", "y", "z"], &[]).await;
-        for id in [me, best, mid, low, lowest] {
-            entry(&pool, id, "life", "x").await;
-        }
-        judged(&pool, me, best, Grade::Poor).await;
-        judged(&pool, me, low, Grade::Strong).await;
-        judged(&pool, me, lowest, Grade::Unclear).await;
+        filed_view(&pool, me, "love", &["marriage", "trust"]).await;
+        let first = profile(&pool, "m", &["f"], None).await;
+        filed_view(&pool, first, "love", &["marriage", "trust"]).await;
+        let second = profile(&pool, "m", &["f"], None).await;
+        filed_view(&pool, second, "love", &["marriage", "children"]).await;
+        let third = profile(&pool, "m", &["f"], None).await;
+        filed_view(&pool, third, "love", &["children", "distance"]).await;
+        let mut state = test_state_with_llm(pool.clone());
+        state.config = Arc::new(Config {
+            judge_top_k: 2,
+            ..(*state.config).clone()
+        });
 
-        let body = get_with(
-            crate::state::test_state_with_llm(pool.clone()),
-            &format!("/v1/match/candidates/{me}"),
-        )
-        .await;
-        let c = body["candidates"].as_array().unwrap();
-        let order: Vec<String> = c
-            .iter()
-            .map(|x| x["user_id"].as_str().unwrap().to_string())
-            .collect();
-        // strong, then unjudged (mid) and unclear (lowest) by score, poor last.
+        let (_, body) = get_from(state, &format!("/v1/match/candidates/{me}")).await;
+
         assert_eq!(
-            order,
-            [low, mid, lowest, best]
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>()
+            ids(body["candidates"].as_array().unwrap()),
+            [first, second, third]
         );
-        assert_eq!(c[0]["chemistry"], "strong");
-        assert!(c[1]["chemistry"].is_null());
-        assert_eq!(c[3]["chemistry"], "poor");
-        assert!(!body.to_string().contains("rationale"));
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn without_a_model_stored_grades_are_not_served(pool: PgPool) {
-        use crate::db::autobio::tests::entry;
-        use crate::db::verdicts::Grade;
-        let me = profile(&pool, "f", &["m"], None).await;
-        mirror(&pool, me, &["a", "b", "c", "d"], &[]).await;
-        let best = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, best, &["a", "b", "c", "d"], &[]).await;
-        let mid = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, mid, &["a", "b", "x", "y"], &[]).await;
-        let low = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, low, &["a", "x", "y", "z"], &[]).await;
-        for id in [me, best, mid, low] {
-            entry(&pool, id, "life", "x").await;
-        }
-        // A stored grade from a time a model was configured: it must not show.
-        judged(&pool, me, low, Grade::Strong).await;
-
-        let body = get_with(
-            test_state(pool.clone()),
-            &format!("/v1/match/candidates/{me}"),
-        )
-        .await;
-        let c = body["candidates"].as_array().unwrap();
-        let order: Vec<String> = c
-            .iter()
-            .map(|x| x["user_id"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(
-            order,
-            [best, mid, low]
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>(),
-            "plain score order"
-        );
-        assert!(c.iter().all(|x| x["chemistry"].is_null()));
-        assert!(queued(&pool).await.is_empty(), "no model: nothing queued");
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn with_a_model_the_top_k_pairs_without_a_fresh_verdict_are_queued(pool: PgPool) {
-        use crate::db::autobio::tests::entry;
-        use crate::db::verdicts::{pair, Grade};
-        let me = profile(&pool, "f", &["m"], None).await;
-        mirror(&pool, me, &["jazz"], &[]).await;
-        entry(&pool, me, "life", "x").await;
-        // Fourteen tied candidates: the heuristic order is ascending id.
-        let mut ids: Vec<Uuid> = (0..14).map(|_| Uuid::new_v4()).collect();
-        ids.sort();
-        for id in &ids {
-            profile_as(&pool, *id, "m", &["f"], None, true).await;
-            mirror(&pool, *id, &["jazz"], &[]).await;
-        }
-        // Positions 0..10 are the top K. 0 has no autobio, 1 is fresh,
-        // 2 is stale; 3..10 are plain eligible pairs; 10..14 sit past K.
-        for id in &ids[1..] {
-            entry(&pool, *id, "life", "y").await;
-        }
-        judged(&pool, me, ids[1], Grade::Promising).await;
-        judged(&pool, me, ids[2], Grade::Promising).await;
-        entry(&pool, ids[2], "life", "changed since").await;
-
-        let state = crate::state::test_state_with_llm(pool.clone());
-        let body = get_with(state, &format!("/v1/match/candidates/{me}?limit=20")).await;
-        assert_eq!(body["candidates"].as_array().unwrap().len(), 14);
-        let stale_row = body["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["user_id"] == ids[2].to_string())
-            .unwrap();
-        assert_eq!(
-            stale_row["chemistry"], "promising",
-            "a stale grade is still shown"
-        );
-
-        // Exactly the top K minus the ineligible: 2..10, stale included.
-        let mut q: Vec<(Uuid, Uuid)> = queued(&pool).await;
-        q.sort();
-        let mut expected: Vec<(Uuid, Uuid)> = ids[2..10].iter().map(|id| pair(me, *id)).collect();
+        let mut expected = [pair(me, first), pair(me, second)];
         expected.sort();
-        assert_eq!(q, expected);
+        assert_eq!(queued(&pool).await, expected);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn without_my_own_autobio_nothing_is_queued(pool: PgPool) {
-        use crate::db::autobio::tests::entry;
+    async fn a_candidate_without_usable_views_is_not_queued(pool: PgPool) {
         let me = profile(&pool, "f", &["m"], None).await;
-        mirror(&pool, me, &["jazz"], &[]).await;
+        testkit::view(&pool, me, "love", "s", Some("mid")).await;
         let him = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, him, &["jazz"], &[]).await;
-        entry(&pool, him, "life", "y").await;
-        get_with(
-            crate::state::test_state_with_llm(pool.clone()),
-            &format!("/v1/match/candidates/{me}"),
-        )
-        .await;
+        testkit::view(&pool, him, "love", "s", Some("mid")).await;
+        let low = profile(&pool, "m", &["f"], None).await;
+        testkit::view(&pool, low, "love", "s", Some("low")).await;
+        testkit::memory(&pool, low, Some("romance"), "c").await;
+
+        assert_eq!(candidates_with_model(&pool, me).await.len(), 2);
+        assert_eq!(queued(&pool).await, [pair(me, him)]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_requester_without_usable_views_queues_nothing(pool: PgPool) {
+        let me = profile(&pool, "f", &["m"], None).await;
+        testkit::view(&pool, me, "love", "s", Some("low")).await;
+        let him = profile(&pool, "m", &["f"], None).await;
+        testkit::view(&pool, him, "love", "s", Some("mid")).await;
+
+        assert_eq!(candidates_with_model(&pool, me).await.len(), 1);
         assert!(queued(&pool).await.is_empty());
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn a_deleted_source_clears_chemistry_until_the_pair_is_judged_again(pool: PgPool) {
-        use crate::db::autobio::tests::{entry, fact};
-        use crate::db::verdicts::{pair, Grade};
-        use crate::engine_client::RowDeletion;
+    async fn a_fresh_verdict_is_not_queued_again_and_a_stale_one_is(pool: PgPool) {
         let me = profile(&pool, "f", &["m"], None).await;
-        mirror(&pool, me, &["jazz"], &[]).await;
         let him = profile(&pool, "m", &["f"], None).await;
-        mirror(&pool, him, &["jazz"], &[]).await;
-        entry(&pool, him, "life", "y").await;
-        // Two entries of mine, each resting on one fact.
-        let now = chrono::Utc::now();
-        let mut facts = Vec::new();
-        for statement in ["Likes jazz.", "Hikes."] {
-            let f = fact(&pool, me, statement, now, now).await;
-            let e = entry(&pool, me, "life", statement).await;
-            sqlx::query("INSERT INTO pothos.autobio_fact_sources VALUES ($1, $2)")
-                .bind(e)
-                .bind(f)
-                .execute(&pool)
-                .await
-                .unwrap();
-            facts.push(f);
+        for user in [me, him] {
+            testkit::view(&pool, user, "love", "s", Some("mid")).await;
         }
-        judged(&pool, me, him, Grade::Strong).await;
-        let delete = |id| RowDeletion {
-            kind: "fact".into(),
-            id,
-            deleted_at: now,
-        };
-        let uri = format!("/v1/match/candidates/{me}");
-        let state = || crate::state::test_state_with_llm(pool.clone());
+        judged(&pool, me, him, Grade::Promising).await;
 
-        // One entry gone, one standing: no grade, and the pair is judged again.
-        crate::db::row_deletions::apply_page(&pool, &[delete(facts[0])])
-            .await
-            .unwrap();
-        let body = get_with(state(), &uri).await;
-        assert!(body["candidates"][0]["chemistry"].is_null());
-        assert_eq!(queued(&pool).await, vec![pair(me, him)]);
+        let c = candidates_with_model(&pool, me).await;
+        assert_eq!(c[0]["chemistry"], "promising");
+        assert!(queued(&pool).await.is_empty());
 
-        sqlx::query("DELETE FROM pothos.judge_queue")
-            .execute(&pool)
-            .await
-            .unwrap();
+        testkit::memory(&pool, him, Some("romance"), "c").await;
+        let c = candidates_with_model(&pool, me).await;
+        assert_eq!(c[0]["chemistry"], "promising", "the old grade still shows");
+        assert_eq!(queued(&pool).await, [pair(me, him)]);
+    }
 
-        // The last entry gone: no autobio, so the pair is not queued again.
-        crate::db::row_deletions::apply_page(&pool, &[delete(facts[1])])
-            .await
-            .unwrap();
-        let body = get_with(state(), &uri).await;
-        assert!(body["candidates"][0]["chemistry"].is_null());
+    /// `me` and four candidates whose scores fall in the order returned.
+    async fn four_by_score(pool: &PgPool) -> (Uuid, [Uuid; 4]) {
+        let me = profile(pool, "f", &["m"], None).await;
+        filed_view(pool, me, "love", &["a", "b", "c"]).await;
+        let mut them = [Uuid::nil(); 4];
+        for (him, concepts) in them.iter_mut().zip([
+            ["a", "b", "c"],
+            ["a", "b", "x"],
+            ["a", "x", "y"],
+            ["x", "y", "z"],
+        ]) {
+            *him = profile(pool, "m", &["f"], None).await;
+            filed_view(pool, *him, "love", &concepts).await;
+        }
+        (me, them)
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn chemistry_reorders_the_list(pool: PgPool) {
+        let (me, [best, second, third, last]) = four_by_score(&pool).await;
+        judged(&pool, me, best, Grade::Poor).await;
+        judged(&pool, me, third, Grade::Strong).await;
+        judged(&pool, me, last, Grade::Unclear).await;
+
+        let c = candidates_with_model(&pool, me).await;
+
+        // Strong, then unjudged and unclear by score, poor last.
+        assert_eq!(ids(&c), [third, second, last, best]);
+        let grades: Vec<_> = c.iter().map(|c| c["chemistry"].clone()).collect();
+        assert_eq!(
+            serde_json::json!(grades),
+            serde_json::json!(["strong", null, "unclear", "poor"])
+        );
+        assert!(!serde_json::json!(c).to_string().contains("rationale"));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn without_a_model_nothing_is_queued_and_chemistry_is_null(pool: PgPool) {
+        let (me, them) = four_by_score(&pool).await;
+        // A stored grade does not show either, nor move anyone.
+        judged(&pool, me, them[2], Grade::Strong).await;
+
+        let (_, body) = get(pool.clone(), &format!("/v1/match/candidates/{me}")).await;
+
+        let c = body["candidates"].as_array().unwrap();
+        assert_eq!(ids(c), them, "plain score order");
+        assert!(c.iter().all(|c| c["chemistry"].is_null()));
         assert!(queued(&pool).await.is_empty());
     }
 }

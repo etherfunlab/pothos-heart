@@ -8,7 +8,6 @@ use utoipa_axum::router::OpenApiRouter;
 use crate::auth::require_caller_secret;
 use crate::state::AppState;
 
-pub mod autobio;
 pub mod candidates;
 pub mod health;
 pub mod profiles;
@@ -19,7 +18,6 @@ fn v1_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(profiles::router())
         .merge(candidates::router())
-        .merge(autobio::router())
 }
 
 pub fn router(state: AppState) -> OpenApiRouter<AppState> {
@@ -52,11 +50,15 @@ mod tests {
             "/healthz",
             "/v1/profiles/{user_id}",
             "/v1/match/candidates/{user_id}",
-            "/v1/autobio/{user_id}",
-            "/v1/autobio/{user_id}/entries/{entry_id}",
         ] {
             assert!(v["paths"][p].is_object(), "{p}");
         }
+        let paths = v["paths"].as_object().unwrap();
+        assert!(
+            !paths.keys().any(|p| p.starts_with("/v1/autobio")),
+            "{:?}",
+            paths.keys()
+        );
         let scheme = &v["components"]["securitySchemes"]["caller_secret"];
         assert!(scheme.is_object());
         assert_eq!(scheme["name"], "x-pothos-caller-secret");

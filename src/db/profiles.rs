@@ -62,10 +62,10 @@ pub async fn upsert(pool: &PgPool, user_id: Uuid, w: &ProfileWrite) -> sqlx::Res
     Ok(())
 }
 
-/// Leave the pool. The user's autobio, its state, and every verdict or queued
-/// pair naming them are deleted in the same transaction, whether or not a
-/// profile row was there, so a repeated DELETE still clears leftovers. The
-/// mirrors stay. `true` if a profile row was removed.
+/// Leave the pool. The concept decisions of the user's views and every verdict
+/// or queued pair naming them are deleted in the same transaction, whether or
+/// not a profile row was there, so a repeated DELETE still clears leftovers.
+/// The mirrors stay. `true` if a profile row was removed.
 pub async fn delete(pool: &PgPool, user_id: Uuid) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     let n = sqlx::query("DELETE FROM pothos.match_profiles WHERE user_id = $1")
@@ -74,8 +74,9 @@ pub async fn delete(pool: &PgPool, user_id: Uuid) -> sqlx::Result<bool> {
         .await?
         .rows_affected();
     for sql in [
-        "DELETE FROM pothos.autobio_entries WHERE user_id = $1",
-        "DELETE FROM pothos.autobio_state WHERE user_id = $1",
+        // Decisions before verdicts, the order the sweeper's pages take them in.
+        "DELETE FROM pothos.view_decisions \
+         WHERE view_id IN (SELECT id FROM pothos.view_mirror WHERE user_id = $1)",
         "DELETE FROM pothos.pair_verdicts WHERE user_lo = $1 OR user_hi = $1",
         "DELETE FROM pothos.judge_queue WHERE user_lo = $1 OR user_hi = $1",
     ] {
@@ -83,6 +84,16 @@ pub async fn delete(pool: &PgPool, user_id: Uuid) -> sqlx::Result<bool> {
     }
     tx.commit().await?;
     Ok(n > 0)
+}
+
+/// Whether the user is in the pool: a profile row with `active = true`.
+pub async fn in_pool_now(pool: &PgPool, user: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pothos.match_profiles WHERE user_id = $1 AND active)",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn load(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Option<MatchProfile>> {

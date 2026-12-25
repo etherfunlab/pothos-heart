@@ -53,6 +53,35 @@ pub async fn apply_page(pool: &PgPool, rows: &[MemoryRow]) -> sqlx::Result<()> {
     tx.commit().await
 }
 
+/// One memory as the judge reads it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct JudgeMemory {
+    pub domain: String,
+    pub content: String,
+}
+
+/// The user's usable memories, newest first, at most the newest `per_domain`
+/// of each domain.
+pub async fn for_judge(
+    pool: &PgPool,
+    user: Uuid,
+    per_domain: i64,
+) -> sqlx::Result<Vec<JudgeMemory>> {
+    sqlx::query_as(
+        "SELECT domain, content FROM ( \
+             SELECT id, domain, content, engine_created_at, \
+                    row_number() OVER (PARTITION BY domain \
+                                       ORDER BY engine_created_at DESC, id) AS nth \
+             FROM pothos.usable_memories WHERE user_id = $1 \
+         ) ranked \
+         WHERE nth <= $2 ORDER BY engine_created_at DESC, id",
+    )
+    .bind(user)
+    .bind(per_domain)
+    .fetch_all(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
@@ -65,8 +94,8 @@ mod tests {
     async fn a_tombstoned_id_is_not_mirrored(pool: PgPool) {
         let (gone, live, u) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let at = |min| Utc.with_ymd_and_hms(2026, 11, 10, 12, min, 0).unwrap();
-        // A fact tombstone with the live memory's id is another stream's row.
-        for (kind, id) in [("memory", gone), ("fact", live)] {
+        // A view tombstone with the live memory's id is another stream's row.
+        for (kind, id) in [("memory", gone), ("view", live)] {
             sqlx::query(
                 "INSERT INTO pothos.row_tombstones (kind, id, deleted_at) VALUES ($1, $2, now())",
             )
@@ -96,5 +125,50 @@ mod tests {
         assert_eq!(ids, vec![live]);
         let cur = load_cursor(&pool).await.unwrap().unwrap();
         assert_eq!((cur.created_at, cur.id), (at(1), live));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn memories_for_the_judge_are_capped_per_domain_newest_first(pool: PgPool) {
+        let u = Uuid::new_v4();
+        let at = |min| Utc.with_ymd_and_hms(2026, 11, 10, 12, min, 0).unwrap();
+        let row = |user_id, domain: Option<&str>, content: &str, min| MemoryRow {
+            id: Uuid::new_v4(),
+            user_id,
+            content: content.into(),
+            category: "preference".into(),
+            metadata: domain.map(|d| serde_json::json!({ "domain": d })),
+            created_at: at(min),
+        };
+        apply_page(
+            &pool,
+            &[
+                row(u, Some("romance"), "romance, oldest", 0),
+                row(u, Some("romance"), "romance, middle", 1),
+                row(u, Some("hobby"), "hobby", 2),
+                row(u, Some("romance"), "romance, newest", 3),
+                row(u, Some("career"), "career", 4),
+                row(u, Some("health"), "health", 4),
+                row(u, Some("family"), "family", 4),
+                row(u, None, "no label", 4),
+                row(Uuid::new_v4(), Some("romance"), "someone else's", 4),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let got = for_judge(&pool, u, 2).await.unwrap();
+
+        let read: Vec<(&str, &str)> = got
+            .iter()
+            .map(|m| (m.domain.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("romance", "romance, newest"),
+                ("everyday", "hobby"),
+                ("romance", "romance, middle"),
+            ]
+        );
     }
 }
