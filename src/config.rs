@@ -1,4 +1,5 @@
-//! Boot-time configuration: env vars for wiring, a TOML file for weights.
+//! Boot-time configuration: env vars for wiring, a TOML file (`pothos.toml`)
+//! for the weights and the two languages.
 //! Parsing is a pure function of a lookup closure so tests never touch the
 //! process environment.
 
@@ -320,10 +321,27 @@ impl Config {
     }
 }
 
+/// What `pothos.toml` holds, checked.
+#[derive(Debug)]
+pub struct PothosFile {
+    pub weights: Weights,
+    /// `[concepts] label_language`: the language new concept labels are
+    /// written in. `en` when absent.
+    pub label_language: String,
+    /// `[judge] language`: the language the judge's rationale is written in.
+    /// `en` when absent.
+    pub judge_language: String,
+}
+
+/// The file as written.
 #[derive(Deserialize)]
-struct WeightsFile {
+struct FileSections {
     weights: WeightsSection,
     geo: GeoLevels,
+    #[serde(default)]
+    concepts: ConceptsSection,
+    #[serde(default)]
+    judge: JudgeSection,
 }
 
 #[derive(Deserialize)]
@@ -338,19 +356,29 @@ struct WeightsSection {
     geo: f64,
 }
 
-impl Weights {
+#[derive(Deserialize, Default)]
+struct ConceptsSection {
+    label_language: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct JudgeSection {
+    language: Option<String>,
+}
+
+impl PothosFile {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read weights file {}: {e}", path.display()))?;
         Self::parse(&text)
     }
 
-    /// All eight weights are required, non-negative, and their sum is finite and
-    /// above zero.
+    /// All eight weights and the three geo levels are required; a language may
+    /// be absent but not blank.
     pub fn parse(toml_text: &str) -> Result<Self, String> {
-        let f: WeightsFile = toml::from_str(toml_text).map_err(|e| format!("weights toml: {e}"))?;
+        let f: FileSections = toml::from_str(toml_text).map_err(|e| format!("pothos toml: {e}"))?;
         let s = f.weights;
-        let w = Self {
+        let weights = Weights {
             categories: [
                 s.values,
                 s.love,
@@ -363,16 +391,38 @@ impl Weights {
             geo: s.geo,
             geo_levels: f.geo,
         };
+        weights.check()?;
+        Ok(Self {
+            weights,
+            label_language: language("concepts.label_language", f.concepts.label_language)?,
+            judge_language: language("judge.language", f.judge.language)?,
+        })
+    }
+}
+
+/// The trimmed language set under `name`, or `en` when absent.
+fn language(name: &str, value: Option<String>) -> Result<String, String> {
+    let lang = value.as_deref().unwrap_or("en").trim();
+    if lang.is_empty() {
+        return Err(format!("{name} must not be blank"));
+    }
+    Ok(lang.to_string())
+}
+
+impl Weights {
+    /// Every weight is non-negative, their sum is finite and above zero, and no
+    /// geo level is above 1.0.
+    fn check(&self) -> Result<(), String> {
         let geo_levels = [
-            ("geo.city", w.geo_levels.city),
-            ("geo.region", w.geo_levels.region),
-            ("geo.country", w.geo_levels.country),
+            ("geo.city", self.geo_levels.city),
+            ("geo.region", self.geo_levels.region),
+            ("geo.country", self.geo_levels.country),
         ];
         let weights = CATEGORIES
             .iter()
-            .zip(w.categories)
+            .zip(self.categories)
             .map(|(category, v)| (format!("weights.{category}"), v))
-            .chain([("weights.geo".to_string(), w.geo)]);
+            .chain([("weights.geo".to_string(), self.geo)]);
         for (name, v) in weights.chain(geo_levels.map(|(name, v)| (name.to_string(), v))) {
             if !v.is_finite() || v < 0.0 {
                 return Err(format!("{name} must be a non-negative number, got {v}"));
@@ -385,10 +435,10 @@ impl Weights {
             }
         }
         // Weights that are finite one by one can still add up to infinity.
-        if !w.total().is_finite() || w.total() <= 0.0 {
+        if !self.total().is_finite() || self.total() <= 0.0 {
             return Err("weights sum must be finite and > 0".into());
         }
-        Ok(w)
+        Ok(())
     }
 
     /// Divisor that maps the weighted sum onto [0, 1].
@@ -407,84 +457,6 @@ impl Weights {
             .map(|(category, _)| category.to_string())
             .collect()
     }
-}
-
-#[derive(Deserialize, Default)]
-struct ConceptsFile {
-    #[serde(default)]
-    concepts: ConceptsSection,
-}
-
-#[derive(Deserialize)]
-struct ConceptsSection {
-    #[serde(default = "default_label_language")]
-    label_language: String,
-}
-
-impl Default for ConceptsSection {
-    fn default() -> Self {
-        Self {
-            label_language: default_label_language(),
-        }
-    }
-}
-
-fn default_label_language() -> String {
-    "en".into()
-}
-
-/// `[concepts] label_language` from the weights file: the language new
-/// concept labels are written in. `en` when absent.
-pub fn label_language(toml_text: &str) -> Result<String, String> {
-    let f: ConceptsFile = toml::from_str(toml_text).map_err(|e| format!("pothos toml: {e}"))?;
-    let lang = f.concepts.label_language.trim().to_string();
-    if lang.is_empty() {
-        return Err("concepts.label_language must not be blank".into());
-    }
-    Ok(lang)
-}
-
-pub fn load_label_language(path: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read weights file {}: {e}", path.display()))?;
-    label_language(&text)
-}
-
-#[derive(Deserialize, Default)]
-struct JudgeFile {
-    #[serde(default)]
-    judge: JudgeSection,
-}
-
-#[derive(Deserialize)]
-struct JudgeSection {
-    #[serde(default = "default_label_language")]
-    language: String,
-}
-
-impl Default for JudgeSection {
-    fn default() -> Self {
-        Self {
-            language: default_label_language(),
-        }
-    }
-}
-
-/// `[judge] language`: the language the judge's rationale is written in.
-/// `en` when absent.
-pub fn judge_language(toml_text: &str) -> Result<String, String> {
-    let f: JudgeFile = toml::from_str(toml_text).map_err(|e| format!("pothos toml: {e}"))?;
-    let lang = f.judge.language.trim().to_string();
-    if lang.is_empty() {
-        return Err("judge.language must not be blank".into());
-    }
-    Ok(lang)
-}
-
-pub fn load_judge_language(path: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read weights file {}: {e}", path.display()))?;
-    judge_language(&text)
 }
 
 #[cfg(test)]
@@ -600,9 +572,11 @@ mod tests {
         }
     }
 
-    /// The shipped weights file with each `key = …` line given a new value.
-    fn weights_with(pairs: &[(&str, &str)]) -> String {
-        include_str!("../pothos.toml")
+    const SHIPPED: &str = include_str!("../pothos.toml");
+
+    /// The shipped file with each `key = …` line given a new value.
+    fn file_with(pairs: &[(&str, &str)]) -> String {
+        SHIPPED
             .lines()
             .map(|line| {
                 pairs
@@ -615,9 +589,20 @@ mod tests {
             .join("\n")
     }
 
+    /// The shipped weights and geo credits followed by `rest`, in place of the
+    /// two language tables.
+    fn without_languages(rest: &str) -> String {
+        let (weights, _) = SHIPPED.split_once("[concepts]").unwrap();
+        assert!(!weights.contains("[judge]"));
+        format!("{weights}{rest}")
+    }
+
     #[test]
-    fn the_shipped_pothos_toml_parses_to_the_defaults() {
-        let w = Weights::parse(include_str!("../pothos.toml")).unwrap();
+    fn the_shipped_pothos_toml_parses_whole() {
+        let file = PothosFile::parse(SHIPPED).unwrap();
+        assert_eq!(file.label_language, "en");
+        assert_eq!(file.judge_language, "en");
+        let w = file.weights;
         assert_eq!(w, Weights::default());
         assert_eq!(
             CATEGORIES,
@@ -641,18 +626,17 @@ mod tests {
 
     #[test]
     fn a_weights_file_missing_any_of_the_eight_is_refused() {
-        let shipped = include_str!("../pothos.toml");
         for key in CATEGORIES.into_iter().chain(["geo"]) {
-            let kept: Vec<&str> = shipped
+            let kept: Vec<&str> = SHIPPED
                 .lines()
                 .filter(|line| !line.starts_with(&format!("{key} =")))
                 .collect();
-            assert_eq!(kept.len() + 1, shipped.lines().count(), "{key}");
-            let err = Weights::parse(&kept.join("\n")).unwrap_err();
+            assert_eq!(kept.len() + 1, SHIPPED.lines().count(), "{key}");
+            let err = PothosFile::parse(&kept.join("\n")).unwrap_err();
             assert!(err.contains(&format!("missing field `{key}`")), "{err}");
         }
         // A file that names other weights than these eight.
-        assert!(Weights::parse(
+        assert!(PothosFile::parse(
             "[weights]\ninterests = 0.5\npersonality_traits = 0.3\ngeo = 0.2\n\
              [geo]\ncity = 1.0\nregion = 0.6\ncountry = 0.3\n"
         )
@@ -663,7 +647,7 @@ mod tests {
     fn weights_must_be_non_negative_finite_and_sum_above_zero() {
         for key in ["love", "geo"] {
             for bad in ["-1", "nan", "inf"] {
-                let err = Weights::parse(&weights_with(&[(key, bad)])).unwrap_err();
+                let err = PothosFile::parse(&file_with(&[(key, bad)])).unwrap_err();
                 assert!(
                     err.contains(&format!("weights.{key}")),
                     "{key}={bad}: {err}"
@@ -675,18 +659,18 @@ mod tests {
             .chain(["geo"])
             .map(|key| (key, "0"))
             .collect();
-        let err = Weights::parse(&weights_with(&zeros)).unwrap_err();
+        let err = PothosFile::parse(&file_with(&zeros)).unwrap_err();
         assert!(err.contains("sum"), "{err}");
         // Each finite, the sum not.
         let err =
-            Weights::parse(&weights_with(&[("love", "1e308"), ("kink", "1e308")])).unwrap_err();
+            PothosFile::parse(&file_with(&[("love", "1e308"), ("kink", "1e308")])).unwrap_err();
         assert!(err.contains("sum"), "{err}");
     }
 
     #[test]
     fn all_categories_at_zero_with_geo_on_is_accepted() {
         let zeros: Vec<(&str, &str)> = CATEGORIES.into_iter().map(|key| (key, "0")).collect();
-        let w = Weights::parse(&weights_with(&zeros)).unwrap();
+        let w = PothosFile::parse(&file_with(&zeros)).unwrap().weights;
         assert_eq!(w.categories, [0.0; 7]);
         assert_eq!(w.total(), 0.2);
         assert!(w.open_categories().is_empty());
@@ -695,7 +679,9 @@ mod tests {
     #[test]
     fn open_categories_lists_only_positive_weights_in_order() {
         assert_eq!(Weights::default().open_categories(), CATEGORIES);
-        let w = Weights::parse(&weights_with(&[("love", "0"), ("taste", "0.0")])).unwrap();
+        let w = PothosFile::parse(&file_with(&[("love", "0"), ("taste", "0.0")]))
+            .unwrap()
+            .weights;
         assert_eq!(
             w.open_categories(),
             ["values", "life", "friendship", "world", "kink"]
@@ -703,13 +689,22 @@ mod tests {
     }
 
     #[test]
+    fn a_weight_that_changes_but_stays_above_zero_leaves_the_open_set_unchanged() {
+        let w = PothosFile::parse(&file_with(&[("kink", "0.2")]))
+            .unwrap()
+            .weights;
+        assert_ne!(w, Weights::default());
+        assert_eq!(w.open_categories(), CATEGORIES);
+    }
+
+    #[test]
     fn geo_levels_above_one_are_rejected_by_name() {
         for key in ["city", "region", "country"] {
-            let err = Weights::parse(&weights_with(&[(key, "1.5")])).unwrap_err();
+            let err = PothosFile::parse(&file_with(&[(key, "1.5")])).unwrap_err();
             assert!(err.contains(&format!("geo.{key}")), "{err}");
         }
         // Exactly 1.0 is the ceiling, not over it.
-        assert!(Weights::parse(&weights_with(&[
+        assert!(PothosFile::parse(&file_with(&[
             ("city", "1.0"),
             ("region", "1.0"),
             ("country", "1.0")
@@ -888,17 +883,15 @@ mod tests {
 
     #[test]
     fn label_language_defaults_to_en_and_rejects_blank() {
-        assert_eq!(label_language("[weights]\nlove = 0.3\n").unwrap(), "en");
-        assert_eq!(
-            label_language("[concepts]\nlabel_language = \"zh-Hans\"\n").unwrap(),
-            "zh-Hans"
-        );
-        let err = label_language("[concepts]\nlabel_language = \"  \"\n").unwrap_err();
+        for absent in ["", "[concepts]\n"] {
+            let file = PothosFile::parse(&without_languages(absent)).unwrap();
+            assert_eq!(file.label_language, "en", "{absent:?}");
+        }
+        let set = file_with(&[("label_language", "\"zh-Hans\"")]);
+        assert_eq!(PothosFile::parse(&set).unwrap().label_language, "zh-Hans");
+        let blank = file_with(&[("label_language", "\"  \"")]);
+        let err = PothosFile::parse(&blank).unwrap_err();
         assert!(err.contains("label_language"), "{err}");
-        // The shipped file serves both readers.
-        let shipped = include_str!("../pothos.toml");
-        assert!(Weights::parse(shipped).is_ok());
-        assert_eq!(label_language(shipped).unwrap(), "en");
     }
 
     #[test]
@@ -1034,28 +1027,40 @@ mod tests {
 
     #[test]
     fn judge_language_defaults_to_en_and_refuses_blank() {
-        assert_eq!(judge_language("[weights]\nlove = 0.3\n").unwrap(), "en");
-        assert_eq!(
-            judge_language("[judge]\nlanguage = \"zh-Hans\"\n").unwrap(),
-            "zh-Hans"
-        );
-        assert!(judge_language("[judge]\nlanguage = \" \"\n")
-            .unwrap_err()
-            .contains("judge.language"));
-        assert_eq!(
-            judge_language(include_str!("../pothos.toml")).unwrap(),
-            "en"
-        );
+        for absent in ["", "[judge]\n"] {
+            let file = PothosFile::parse(&without_languages(absent)).unwrap();
+            assert_eq!(file.judge_language, "en", "{absent:?}");
+        }
+        let set = file_with(&[("language", "\"zh-Hans\"")]);
+        assert_eq!(PothosFile::parse(&set).unwrap().judge_language, "zh-Hans");
+        let blank = file_with(&[("language", "\" \"")]);
+        let err = PothosFile::parse(&blank).unwrap_err();
+        assert!(err.contains("judge.language"), "{err}");
+    }
+
+    #[test]
+    fn a_blank_language_or_a_missing_weight_names_its_key() {
+        let no_kink = SHIPPED.replace("kink = 0.3\n", "");
+        assert_ne!(no_kink, SHIPPED);
+        for (text, key) in [
+            (file_with(&[("language", "\" \"")]), "judge.language"),
+            (
+                file_with(&[("label_language", "\"\"")]),
+                "concepts.label_language",
+            ),
+            (no_kink, "kink"),
+        ] {
+            let err = PothosFile::parse(&text).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
     }
 
     #[test]
     fn an_autobio_table_in_the_file_is_ignored() {
-        let text = format!(
-            "{}\n[autobio]\nlanguage = \"zh-Hans\"\n",
-            include_str!("../pothos.toml")
-        );
-        assert_eq!(Weights::parse(&text).unwrap(), Weights::default());
-        assert_eq!(judge_language(&text).unwrap(), "en");
-        assert_eq!(label_language(&text).unwrap(), "en");
+        let text = format!("{SHIPPED}\n[autobio]\nlanguage = \"zh-Hans\"\n");
+        let file = PothosFile::parse(&text).unwrap();
+        assert_eq!(file.weights, Weights::default());
+        assert_eq!(file.judge_language, "en");
+        assert_eq!(file.label_language, "en");
     }
 }

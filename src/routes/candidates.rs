@@ -186,6 +186,7 @@ mod tests {
     use crate::auth::CALLER_SECRET_HEADER;
     use crate::config::{Config, Weights};
     use crate::db::profiles::{self, ProfileWrite};
+    use crate::db::settings;
     use crate::db::testkit;
     use crate::db::verdicts::{self, pair, Grade};
     use crate::routes::build_app;
@@ -545,12 +546,23 @@ mod tests {
     /// A verdict for the pair, at both users' current versions.
     async fn judged(pool: &PgPool, me: Uuid, other: Uuid, grade: Grade) {
         let open = Weights::default().open_categories();
+        settings::apply_open_categories(pool, &open).await.unwrap();
         let v = verdicts::versions(pool, &[me, other], &open).await.unwrap();
         let (lo, hi) = pair(me, other);
-        let stored = verdicts::store(pool, lo, hi, v[&lo], v[&hi], grade, "the rationale", "m")
-            .await
-            .unwrap();
-        assert!(stored);
+        let stored = verdicts::store(
+            pool,
+            lo,
+            hi,
+            v[&lo],
+            v[&hi],
+            grade,
+            "the rationale",
+            "m",
+            &open,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, verdicts::StoreOutcome::Stored);
     }
 
     async fn queued(pool: &PgPool) -> Vec<(Uuid, Uuid)> {

@@ -73,17 +73,33 @@ async fn run_migrate() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
     let config = config::Config::from_env()?;
-    let weights = config::Weights::load(&config.weights_path)?;
-    let label_language = config::load_label_language(&config.weights_path)?;
-    let judge_language = config::load_judge_language(&config.weights_path)?;
+    let config::PothosFile {
+        weights,
+        label_language,
+        judge_language,
+    } = config::PothosFile::load(&config.weights_path)?;
     let pool = db::connect(&config.database_url).await?;
     // Without the current schema the routes and the sweeper could only fail.
-    sqlx::query("SELECT 1 FROM pothos.view_cursor")
+    sqlx::query("SELECT 1 FROM pothos.applied_settings")
         .execute(&pool)
         .await
         .map_err(|e| {
-            format!("cannot read pothos.view_cursor, which this version needs; run `migrate` first: {e}")
+            format!("cannot read pothos.applied_settings, which this version needs; run `migrate` first: {e}")
         })?;
+    // Before the sweeper, so the judge starts on a cache that holds nothing
+    // made under another set.
+    let open = weights.open_categories();
+    if let Some(reapplied) = db::settings::apply_open_categories(&pool, &open).await? {
+        let previous = reapplied
+            .previous
+            .map_or_else(|| "none stored".to_string(), |set| format!("{set:?}"));
+        tracing::info!(
+            %previous,
+            current = ?open,
+            verdicts = reapplied.deleted,
+            "the set of open categories changed; every verdict is cleared"
+        );
+    }
     let bind_addr = config.bind_addr.clone();
     let state = state::AppState {
         pool,
@@ -94,7 +110,7 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
         client: llm::LlmClient::new(llm),
         label_language,
         max_per_tick: state.config.concept_max_per_tick,
-        open: state.weights.open_categories(),
+        open: open.clone(),
     });
     // A per-tick cap of 0 turns the judge off.
     let judge_task = state
@@ -109,7 +125,7 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
             ),
             language: judge_language,
             max_per_tick: state.config.judge_max_per_tick,
-            open: state.weights.open_categories(),
+            open,
             max_memories_per_domain: state.config.judge_max_memories_per_domain,
         });
     match (&state.config.engine, state.config.sweep_interval) {

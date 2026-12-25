@@ -11,6 +11,7 @@ pub mod erasures;
 pub mod memories;
 pub mod profiles;
 pub mod row_deletions;
+pub mod settings;
 pub mod verdicts;
 pub mod views;
 
@@ -181,6 +182,7 @@ mod tests {
         assert_eq!(
             tables,
             vec![
+                "applied_settings",
                 "concepts",
                 "erasure_cursor",
                 "judge_queue",
@@ -245,12 +247,12 @@ mod tests {
         .unwrap();
         assert!(n >= 1, "view_concepts.concept has no leading index");
 
-        for cursor in ["memory_cursor", "view_cursor"] {
-            let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM pothos.{cursor}"))
+        for table in ["applied_settings", "memory_cursor", "view_cursor"] {
+            let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM pothos.{table}"))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(rows, 1, "{cursor}");
+            assert_eq!(rows, 1, "{table}");
         }
     }
 
@@ -352,6 +354,54 @@ mod tests {
                     .unwrap();
             assert!(gone, "{table}");
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn migration_0008_adds_one_table_and_touches_nothing_else(pool: PgPool) {
+        for sql in [
+            include_str!("../../migrations/0001_init.sql"),
+            include_str!("../../migrations/0002_phrase_ledger_and_concepts.sql"),
+            include_str!("../../migrations/0003_autobio_and_judge.sql"),
+            include_str!("../../migrations/0004_facts_erasures_age.sql"),
+            include_str!("../../migrations/0005_row_deletions.sql"),
+            include_str!("../../migrations/0006_autobio_batches.sql"),
+            include_str!("../../migrations/0007_views.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        testkit::join_pool(&pool, a, true).await;
+        testkit::view(&pool, a, "love", "s", Some("high")).await;
+        testkit::verdict(&pool, a, b).await;
+        let rows = |pool: PgPool| async move {
+            let mut all: Vec<serde_json::Value> = Vec::new();
+            for table in ["match_profiles", "view_mirror", "pair_verdicts"] {
+                all.extend(
+                    sqlx::query_scalar::<_, serde_json::Value>(&format!(
+                        "SELECT to_jsonb(t) FROM pothos.{table} t"
+                    ))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap(),
+                );
+            }
+            all
+        };
+        let before = rows(pool.clone()).await;
+        assert_eq!(before.len(), 3);
+
+        sqlx::raw_sql(include_str!("../../migrations/0008_applied_settings.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(rows(pool.clone()).await, before);
+        let never_stored: Vec<bool> =
+            sqlx::query_scalar("SELECT open_categories IS NULL FROM pothos.applied_settings")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(never_stored, vec![true]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

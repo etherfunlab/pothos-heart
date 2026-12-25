@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 /// The body of every error response.
 #[derive(Serialize, ToSchema)]
 pub struct ErrorBody {
-    /// Machine-readable code: `bad_request`, `forbidden`, `not_in_pool` or `internal`.
+    /// Machine-readable code: `bad_request`, `forbidden`, `not_found`, `not_in_pool` or `internal`.
     pub error: String,
     /// Human-readable detail.
     pub message: String,
@@ -22,6 +22,8 @@ pub enum AppError {
     Forbidden,
     #[error("{0}")]
     BadRequest(String),
+    #[error("no such route")]
+    NotFound,
     #[error("user is not in the match pool")]
     NotInPool,
     #[error("database error")]
@@ -47,6 +49,7 @@ impl IntoResponse for AppError {
         let (status, code) = match &self {
             AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            AppError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             AppError::NotInPool => (StatusCode::NOT_FOUND, "not_in_pool"),
             AppError::Sqlx(e) => {
                 tracing::error!(error = %e, "database error");

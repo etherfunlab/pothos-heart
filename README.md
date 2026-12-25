@@ -45,9 +45,15 @@ The weights `pothos.toml` ships with, one per category plus `geo`:
 |---|---|---|---|---|---|---|---|
 | 0.3 | 0.3 | 0.1 | 0.1 | 0.1 | 0.1 | 0.05 | 0.2 |
 
-`score` is the weighted sum of the seven overlaps and the geo credit, divided by the total of the weights. All eight weights are required, none may be negative, and their sum must be above zero; anything else refuses boot.
+`score` is the weighted sum of the seven overlaps and the geo credit, divided by the total of the weights. All eight weights are required, none may be negative, and their sum must be above zero and finite; anything else refuses boot.
 
-**A category at weight 0 is off entirely**: its views are not filed under topics, not scored and not shown to the judge. Use it to keep a kind of view out of matching, such as `kink`, or `world`, which holds political and religious positions. The switch covers views only: the judge still reads the usable memories, whatever they mention. Turning a category off or on does not reliably make cached grades stale: a user's version (see Judge) moves only when the category holds their newest usable row or all their usable views, and a grade stays fresh when neither user's version moved. So once the service runs with the new weights, clear the grades: `DELETE FROM pothos.pair_verdicts`. Pairs are then judged again as candidates requests queue them.
+**A category at weight 0 is off entirely**: its views are not filed under topics, not scored and not shown to the judge. Use it to keep a kind of view out of matching, such as `kink`, or `world`, which holds political and religious positions. The switch covers views only: the judge still reads the usable memories, whatever they mention.
+
+**Turning a category off or on clears the judge's grades.** Each `serve` start compares the set of switched-on categories with the one stored at the previous start. When they differ it deletes every verdict, stores its own set and logs "the set of open categories changed; every verdict is cleared". Only which categories are on counts: moving a weight from 0.3 to 0.2 clears nothing, moving it to or from 0 does, and `geo` is not part of the set. Queued pairs stay queued; the others are judged again as candidates requests queue them.
+
+A verdict is stored only under the set of the latest start. A judge whose own set is another one judges nothing, and queued pairs stay queued for the judge on the applied set. When a start changes the set while a judge step is still running on the old one, the verdict of a call already in flight is not written, its pair stays queued like the ones behind it, and the step ends. A step that ends for this reason, at its first pair or a later one, logs "the judge's open categories are not the applied set; no pair is judged this sweep"; while the sets differ, that is every sweep that finds a pair queued. The remedy: make every instance read the same `pothos.toml` and restart the instance that sweeps, since a start applies its own set.
+
+So instances that share a database must share one `pothos.toml`, those with `SWEEP_DISABLED=1` included, since every `serve` start makes the comparison. Where their sets differ, each start that follows one on another set clears the verdicts again, and only a judge on the set of the instance that started last stores any.
 
 **The daily re-walk.** The engine computes `level` as the stream is read, and a level can move without the view being sent again. So once `VIEWS_REWALK_SECS` (default 86400) has passed since the last complete one, the views step reads the whole stream from the start. A re-walk that fails midway starts over on the next sweep. A view read again unchanged keeps its topics and moves no version. `0` turns the re-walk off.
 
@@ -55,8 +61,8 @@ The weights `pothos.toml` ships with, one per category plus `geo`:
 
 - Each answer is checked on its own. Labels are stored trimmed and lowercase; one longer than 24 characters or holding a control character is dropped, only the first three are kept, and what is left is the decision. A view the reply leaves out or answers twice waits for the next sweep.
 - A decision without topics means the view takes no part in the score. The judge still reads the view. A view with no decision yet takes no part in the score either.
-- When the provider refuses a batch (a 4xx such as moderation, or a reply without content), or the reply is not the JSON asked for, the batch's views are sent again one by one. A view that is again refused, or whose own reply is not that JSON, is recorded without topics, but only when at least one view of that batch was answered. When views were left to send and none was answered, the model is taken to be failing every request: nothing is recorded and the step ends for that sweep.
-- That last case repeats: the same views head the next sweep, and the views behind their batch wait until one of the batch is answered. The log shows "concept batch refused or unreadable; sending its views one by one" and then "concept step failed; views stay undecided" on every sweep; a single view whose reply is not the JSON asked for is not sent twice, so only the second line appears. The `error` on the second line tells the two apart: "llm answered HTTP …" or "llm reply has no message content" is a refusal, "no view of the batch got a readable answer: …" a reply that is not the JSON asked for. The remedy is the same. Fix the model setting if it is wrong. For a view the model will never file, record the decision by hand; it then takes no part in the score. The log does not name the views. This lists the undecided ones in the order the step takes them, so the stuck batch is at the top; keep only the categories whose weight is above 0:
+- When the provider refuses a batch (a 4xx such as moderation, or a reply without content), or the reply is not the JSON asked for, the batch's views are sent again one by one. A view that is again refused, or whose own reply is not that JSON, is recorded without topics, but only when at least one view of that batch was answered. Each view recorded this way is logged: "a view got no usable answer on its own and is recorded as taking no part", with the view's id as `view` and a `reason`, which is the provider's status ("llm answered HTTP …"), "no content" or "the reply could not be read". When views were left to send and none was answered, the model is taken to be failing every request: nothing is recorded and the step ends for that sweep.
+- That last case repeats: the same views head the next sweep, and the views behind their batch wait until one of the batch is answered. The log shows "concept batch refused or unreadable; sending its views one by one" and then "concept step failed; views stay undecided" on every sweep; a single view whose reply is not the JSON asked for is not sent twice, so only the second line appears. The `error` on the second line tells the two apart: "llm answered HTTP …" or "llm reply has no message content" is a refusal, "no view of the batch got a readable answer: …" a reply that is not the JSON asked for. The remedy is the same. Fix the model setting if it is wrong. To get a view out of the way before the model decides on it, record the decision by hand; it then takes no part in the score. These two lines do not name the views. This lists the undecided ones in the order the step takes them, so the stuck batch is at the top; keep only the categories whose weight is above 0:
 
   ```sql
   SELECT v.id, v.category, v.statement
@@ -102,7 +108,7 @@ Candidates carry the grade as `chemistry` and are reordered by it: strong, promi
 **Versions.** A user's version is the last time a usable view or usable memory of theirs was stored or changed here; a user without a usable view has none. The grade is cached with both versions.
 
 - *Stale*: a usable view or memory stored for the first time, or a view that is usable after its statement or level changed, moves the version. The next candidates request that ranks the pair high enough queues it again, and the old grade stays on the candidate until it is judged again.
-- *Deleted*: when something the judge may have read goes away, every verdict naming that user is deleted, and `chemistry` is `null` until the pair is judged again. That is the case when a confident view is deleted, stops being confident or changes category, and when a usable memory is deleted.
+- *Deleted*: when something the judge may have read goes away, every verdict naming that user is deleted, and `chemistry` is `null` until the pair is judged again. That is the case when a confident view is deleted, stops being confident or changes category, and when a usable memory is deleted. Turning a category off or on deletes every verdict, whoever it names, at the next `serve` start; see [Views and topics](#views-and-topics).
 - *Neither*: cached grades stay as they are, still fresh, after a change of the judge's model (`JUDGE_MODEL`, or `LLM_MODEL` while `JUDGE_MODEL` is unset), `[judge] language` or `JUDGE_MAX_MEMORIES_PER_DOMAIN`. To have pairs judged again under the new setting, run `DELETE FROM pothos.pair_verdicts`.
 
 **Failures.** A request the provider refuses, or a reply without a valid grade and rationale, drops that pair until a later candidates request queues it again, and the step moves on. When the provider is unreachable or turns every request away, the step ends for that sweep; the pairs stay queued, and the one that failed moves to the back so it does not head every sweep.
@@ -145,7 +151,23 @@ Each `v*` tag publishes `ghcr.io/etherfunlab/pothos-heart:<version>` (and `:late
 - Run one instance with the sweeper on. A platform that stops idle machines also stops the sweeper, so keep that instance running.
 - `GET /healthz` is the health check.
 
-## Upgrading from 0.7
+## Upgrading
+
+### From 0.8.0
+
+Run `migrate`, then `serve`. No setting changes where every instance already reads the same `pothos.toml`, and the engine stays at v3.3 or later.
+
+- **Migration `0008`** adds one table, `pothos.applied_settings`, which holds the set of switched-on categories, and changes nothing else.
+- **The first start clears the verdicts once**, because it has no stored set to compare with. It logs "the set of open categories changed; every verdict is cleared" with `previous=none stored` and the number deleted as `verdicts=…`. `chemistry` is `null` until the pairs are judged again, as candidates requests queue them.
+- **Every instance must have the same categories switched on.** From 0.8.1 every `serve` start applies its set, an instance with `SWEEP_DISABLED=1` included. An instance whose set differs from that of the instance that sweeps clears the verdicts when it starts after it, and the judge then judges nothing until the sweeping instance is restarted. A platform that stops and starts idle machines repeats this.
+- **Do not switch a category in the same step.** 0.8.0 stores verdicts without checking the set, so a 0.8.0 instance that is still sweeping can store one made under the old set after 0.8.1 has cleared them. The simple path is to upgrade with the file as it is and switch the category at a later restart, once no 0.8.0 instance runs. To do both at once, stop every 0.8.0 instance before 0.8.1 starts.
+- **An unknown path** answers `404` with the `not_found` body whether or not the caller secret is sent. 0.8.0 answered `403 forbidden` without the secret, and a `404` with no body when it was sent.
+
+**Rolling back to 0.8.0** works with `serve`, which runs against the migrated database. That image's `migrate` fails, because the database holds a migration it does not know, so skip the release step. 0.8.0 neither reads nor writes the stored set: turning a category off or on clears nothing there.
+
+When going back to 0.8.0, stop 0.8.1 and run `UPDATE pothos.applied_settings SET open_categories = NULL`. The next 0.8.1 start then clears the verdicts once, whatever was switched in between; stop 0.8.0 before it. To delete them by hand instead, keep this order: stop 0.8.0, run `DELETE FROM pothos.pair_verdicts`, start 0.8.1.
+
+### From 0.7
 
 Migration `0007` cannot be undone, and 0.7 does not run against a migrated database. Going back means restoring a backup. Do steps 1 to 3 before `migrate`: it reads only `DATABASE_URL`, so it commits `0007` even where `serve` then refuses to boot on a 0.7 `pothos.toml`.
 
@@ -173,7 +195,7 @@ Stop every 0.7 instance before 0.8 sweeps the same database. 0.7 skips `view` to
 | "ENGINE_VIEWS_SECRET is not set: views are not read, and with none mirrored scores are geography only" | At boot: step 3 was missed. |
 | "the engine has no views export: is it v3.3 or later, with VIEWS_EXPORT_SECRET set?" | The views stream answered 404. |
 | "the views export refused the secret; skipped" | The views stream answered 403: `VIEWS_EXPORT_SECRET` differs from `ENGINE_VIEWS_SECRET`, or is not set on an engine that has a master secret. |
-| "no mirrored view has a level, so none is usable; the engine computes levels only with a [tasks.view_extraction] section in its model config" | The views arrive, but the engine has no such section. |
+| "no mirrored view has a level, so none is usable; the engine computes levels only with a [tasks.view_extraction] section in its model config" | The views arrive, but the engine has no such section. Once it is added, the warning stops as soon as one view arrives with a level, which can be the next sweep; the views mirrored earlier get theirs with the next re-walk. Step 5 says how to force one. |
 | "the engine turned the … stream away; check that ENGINE_BASE_URL is the engine, that the engine is v3.3 or later, and that INSIGHTS_EXPORT_SECRET is set there and equals ENGINE_EXPORT_SECRET here" | The `erasure`, `row-deletion` or `memories` stream answered 403 or 404. |
 | "a deletion stream failed; the model steps are skipped this sweep" | The erasure or the row-deletion stream could not be read; the warning about that stream says why. No view is filed and no pair judged until both can be read. |
 
@@ -195,6 +217,8 @@ DELETE /v1/profiles/{user_id}            leave the pool
 GET    /v1/match/candidates/{user_id}    ranked candidates, limit clamped to 1..=100 (default 20)
 GET    /healthz                          public
 ```
+
+Any other path answers `404` with `{"error":"not_found","message":"no such route"}`, with or without the secret.
 
 `PUT /v1/profiles/{user_id}` body:
 

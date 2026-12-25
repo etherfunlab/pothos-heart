@@ -223,12 +223,30 @@ pub async fn is_fresh(
     .await
 }
 
+/// What `store` did with a verdict.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Stored,
+    /// Refused: one of the two users is not in the pool.
+    NotInPool,
+    /// Refused: the applied set is not the judge's own. Holds the applied one,
+    /// `None` when no start has stored one.
+    OtherSet(Option<Vec<String>>),
+}
+
 /// Record a verdict with the versions it read and drop the pair from the
-/// queue, in one transaction. Both users' active profile rows are share-locked
-/// first, so a concurrent leave or pause waits. If either user is not in the
-/// pool, no verdict is written (its rationale quotes what the judge read about
-/// both), the queue row is dropped, and this returns `false`.
-#[allow(clippy::too_many_arguments)] // one row's columns
+/// queue, in one transaction. `open` is the set of open categories the judge
+/// read under. Two refusals write no verdict:
+/// - `open` is not the applied set (never applied counts as not). The pair
+///   stays queued for a judge on the applied set.
+/// - Either user is not in the pool (the rationale quotes what the judge read
+///   about both). The pair leaves the queue.
+///
+/// Two share locks come first, always in this order: the `applied_settings`
+/// row, so a start that changes the set waits and then deletes what was
+/// written here; then both users' active profile rows, so a concurrent leave
+/// or pause waits.
+#[allow(clippy::too_many_arguments)] // one row's columns, and the set it was made under
 pub async fn store(
     pool: &PgPool,
     lo: Uuid,
@@ -238,8 +256,18 @@ pub async fn store(
     grade: Grade,
     rationale: &str,
     model: &str,
-) -> sqlx::Result<bool> {
+    open: &[String],
+) -> sqlx::Result<StoreOutcome> {
     let mut tx = pool.begin().await?;
+    let applied: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT open_categories FROM pothos.applied_settings WHERE id = 1 FOR SHARE",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if applied.as_deref() != Some(open) {
+        tx.commit().await?;
+        return Ok(StoreOutcome::OtherSet(applied));
+    }
     let in_pool: Vec<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM pothos.match_profiles WHERE user_id = ANY($1) AND active FOR SHARE",
     )
@@ -253,7 +281,7 @@ pub async fn store(
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        return Ok(false);
+        return Ok(StoreOutcome::NotInPool);
     }
     sqlx::query(
         "INSERT INTO pothos.pair_verdicts \
@@ -279,7 +307,7 @@ pub async fn store(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(StoreOutcome::Stored)
 }
 
 /// Drop every verdict that names any of `users`. Queued pairs stay.
@@ -300,11 +328,22 @@ mod tests {
     use super::*;
     use crate::config::Weights;
     use crate::db::testkit::{self, join_pool};
-    use crate::db::views;
+    use crate::db::{settings, views};
     use crate::engine_client::ViewRow;
 
     fn at(min: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 20, 12, min, 0).unwrap()
+    }
+
+    fn set(categories: &[&str]) -> Vec<String> {
+        categories.iter().map(|c| c.to_string()).collect()
+    }
+
+    /// The set `store` is called under, applied as a `serve` start does.
+    async fn applied(pool: &PgPool, categories: &[&str]) -> Vec<String> {
+        let open = set(categories);
+        settings::apply_open_categories(pool, &open).await.unwrap();
+        open
     }
 
     #[test]
@@ -337,17 +376,18 @@ mod tests {
 
     #[sqlx::test(migrations = "./migrations")]
     async fn a_verdict_is_fresh_while_both_versions_stand(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
         let (me, him, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for id in [me, him] {
             join_pool(&pool, id, true).await;
         }
         let v = HashMap::from([(me, at(0)), (him, at(1))]);
         let (lo, hi) = pair(me, him);
-        assert!(
-            store(&pool, lo, hi, v[&lo], v[&hi], Grade::Strong, "r", "m")
-                .await
-                .unwrap()
-        );
+        let grade = Grade::Strong;
+        let stored = store(&pool, lo, hi, v[&lo], v[&hi], grade, "r", "m", &open)
+            .await
+            .unwrap();
+        assert_eq!(stored, StoreOutcome::Stored);
 
         let got = for_candidates(&pool, me, &[him, other], &v).await.unwrap();
         assert_eq!(got.len(), 1);
@@ -382,17 +422,18 @@ mod tests {
 
     #[sqlx::test(migrations = "./migrations")]
     async fn a_user_without_a_version_makes_the_verdict_stale(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
         let (me, him) = (Uuid::new_v4(), Uuid::new_v4());
         for id in [me, him] {
             join_pool(&pool, id, true).await;
         }
         let v = HashMap::from([(me, at(0)), (him, at(1))]);
         let (lo, hi) = pair(me, him);
-        assert!(
-            store(&pool, lo, hi, v[&lo], v[&hi], Grade::Promising, "r", "m")
-                .await
-                .unwrap()
-        );
+        let grade = Grade::Promising;
+        let stored = store(&pool, lo, hi, v[&lo], v[&hi], grade, "r", "m", &open)
+            .await
+            .unwrap();
+        assert_eq!(stored, StoreOutcome::Stored);
 
         for missing in [me, him] {
             let mut versions = v.clone();
@@ -405,6 +446,7 @@ mod tests {
 
     #[sqlx::test(migrations = "./migrations")]
     async fn the_queue_dedupes_pairs_and_store_clears_its_row(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
         let (me, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         for id in [me, a, b] {
             join_pool(&pool, id, true).await;
@@ -418,12 +460,12 @@ mod tests {
 
         let (lo, hi) = pair(me, a);
         let t = at(0);
-        assert!(store(&pool, lo, hi, t, t, Grade::Poor, "r", "m")
-            .await
-            .unwrap());
-        assert!(store(&pool, lo, hi, t, t, Grade::Unclear, "r2", "m2")
-            .await
-            .unwrap());
+        for (grade, rationale, model) in [(Grade::Poor, "r", "m"), (Grade::Unclear, "r2", "m2")] {
+            let stored = store(&pool, lo, hi, t, t, grade, rationale, model, &open)
+                .await
+                .unwrap();
+            assert_eq!(stored, StoreOutcome::Stored);
+        }
         assert_eq!(take(&pool, 10).await.unwrap(), vec![pair(me, b)]);
         let (grade, rationale): (String, String) = sqlx::query_as(
             "SELECT grade, rationale FROM pothos.pair_verdicts WHERE user_lo = $1 AND user_hi = $2",
@@ -471,6 +513,7 @@ mod tests {
 
     #[sqlx::test(migrations = "./migrations")]
     async fn store_writes_nothing_when_a_side_is_paused_or_gone(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
         let t = at(0);
         for gone in [false, true] {
             // Once for each side of the stored pair.
@@ -490,16 +533,152 @@ mod tests {
                     join_pool(&pool, leaver, false).await;
                 }
 
-                let stored = store(&pool, lo, hi, t, t, Grade::Strong, "r", "m")
+                let stored = store(&pool, lo, hi, t, t, Grade::Strong, "r", "m", &open)
                     .await
                     .unwrap();
 
                 let case = format!("gone {gone}, lo {lo_leaves}");
-                assert!(!stored, "{case}");
+                assert_eq!(stored, StoreOutcome::NotInPool, "{case}");
                 assert_eq!(testkit::verdicts_naming(&pool, leaver).await, 0, "{case}");
                 assert!(take(&pool, 10).await.unwrap().is_empty(), "{case}");
             }
         }
+    }
+
+    /// Queue a pair of pool members and store a verdict made under `open`.
+    /// Returns what `store` answered, how many verdicts name the pair, and
+    /// whether it is still queued.
+    async fn store_queued_pair(pool: &PgPool, open: &[String]) -> (StoreOutcome, i64, bool) {
+        let (lo, hi) = pair(Uuid::new_v4(), Uuid::new_v4());
+        join_pool(pool, lo, true).await;
+        join_pool(pool, hi, true).await;
+        enqueue(pool, lo, &[hi]).await.unwrap();
+        let t = at(0);
+        let stored = store(pool, lo, hi, t, t, Grade::Strong, "r", "m", open)
+            .await
+            .unwrap();
+        let queued = take(pool, 10).await.unwrap().contains(&(lo, hi));
+        (stored, testkit::verdicts_naming(pool, lo).await, queued)
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_writes_nothing_under_a_set_that_is_not_the_applied_one(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
+        let other = set(&["love", "kink"]);
+        assert_eq!(
+            store_queued_pair(&pool, &other).await,
+            (StoreOutcome::OtherSet(Some(open.clone())), 0, true)
+        );
+        assert_eq!(
+            store_queued_pair(&pool, &open).await,
+            (StoreOutcome::Stored, 1, false)
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_writes_nothing_before_any_set_is_applied(pool: PgPool) {
+        for open in [set(&["love"]), set(&[])] {
+            assert_eq!(
+                store_queued_pair(&pool, &open).await,
+                (StoreOutcome::OtherSet(None), 0, true)
+            );
+        }
+    }
+
+    /// Wait until `n` backends of this database wait for a lock, or `task` has
+    /// ended without waiting. Panics when neither happens within a few seconds.
+    async fn until_blocked<T>(pool: &PgPool, n: i64, task: &tokio::task::JoinHandle<T>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !task.is_finished() {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting >= n {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{waiting} backends wait for a lock, not {n}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// `store` for (lo, hi) under `open`, on its own task.
+    fn spawn_store(
+        pool: &PgPool,
+        lo: Uuid,
+        hi: Uuid,
+        open: Vec<String>,
+    ) -> tokio::task::JoinHandle<StoreOutcome> {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let t = at(0);
+            store(&pool, lo, hi, t, t, Grade::Strong, "r", "m", &open)
+                .await
+                .unwrap()
+        })
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_store_waits_for_a_start_that_is_changing_the_set(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
+        let (lo, hi) = pair(Uuid::new_v4(), Uuid::new_v4());
+        join_pool(&pool, lo, true).await;
+        join_pool(&pool, hi, true).await;
+
+        let mut start = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM pothos.applied_settings WHERE id = 1 FOR UPDATE")
+            .execute(&mut *start)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pothos.applied_settings SET open_categories = $1 WHERE id = 1")
+            .bind(set(&["love", "kink"]))
+            .execute(&mut *start)
+            .await
+            .unwrap();
+        let storing = spawn_store(&pool, lo, hi, open);
+        until_blocked(&pool, 1, &storing).await;
+        start.commit().await.unwrap();
+
+        assert_eq!(
+            storing.await.unwrap(),
+            StoreOutcome::OtherSet(Some(set(&["love", "kink"])))
+        );
+        assert_eq!(testkit::verdicts_naming(&pool, lo).await, 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_start_that_changes_the_set_waits_for_a_store_and_deletes_its_verdict(pool: PgPool) {
+        let open = applied(&pool, &["love"]).await;
+        let (lo, hi) = pair(Uuid::new_v4(), Uuid::new_v4());
+        join_pool(&pool, lo, true).await;
+        join_pool(&pool, hi, true).await;
+
+        // Holds the store between its check of the set and its write.
+        let mut profile = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM pothos.match_profiles WHERE user_id = $1 FOR UPDATE")
+            .bind(lo)
+            .execute(&mut *profile)
+            .await
+            .unwrap();
+        let storing = spawn_store(&pool, lo, hi, open);
+        until_blocked(&pool, 1, &storing).await;
+        let starting = tokio::spawn({
+            let pool = pool.clone();
+            async move { applied(&pool, &["love", "kink"]).await }
+        });
+        until_blocked(&pool, 2, &starting).await;
+        profile.commit().await.unwrap();
+
+        // The set it read under still stood.
+        assert_eq!(storing.await.unwrap(), StoreOutcome::Stored);
+        starting.await.unwrap();
+        assert_eq!(testkit::verdicts_naming(&pool, lo).await, 0);
     }
 
     #[sqlx::test(migrations = "./migrations")]

@@ -303,7 +303,7 @@ mod tests {
 
     use super::*;
     use crate::config::{EngineConfig, LlmConfig, Weights};
-    use crate::db::{testkit, verdicts};
+    use crate::db::{settings, testkit, verdicts};
     use crate::llm::LlmClient;
 
     fn client(server: &MockServer) -> EngineClient {
@@ -985,6 +985,10 @@ mod tests {
             let server = MockServer::start().await;
             engine_with(&server, stream, ResponseTemplate::new(status)).await;
             let (concepts, judge) = model_steps(&server);
+            // Without the skip the judge would make its call.
+            settings::apply_open_categories(&pool, &judge.open)
+                .await
+                .unwrap();
 
             tick(&pool, &client(&server), Some(&concepts), Some(&judge), DAY).await;
             assert_eq!(
@@ -1011,6 +1015,9 @@ mod tests {
         let graded = r#"{"rationale": "both believe", "grade": "strong"}"#;
         on_model(&server, "person_a", graded).await;
         let (concepts, judge) = model_steps(&server);
+        settings::apply_open_categories(&pool, &judge.open)
+            .await
+            .unwrap();
 
         tick(&pool, &client(&server), Some(&concepts), Some(&judge), DAY).await;
         assert_eq!(

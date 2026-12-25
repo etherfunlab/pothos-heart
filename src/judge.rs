@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use crate::db::memories::{self, JudgeMemory};
 use crate::db::profiles;
-use crate::db::verdicts::{self, Grade};
+use crate::db::settings;
+use crate::db::verdicts::{self, Grade, StoreOutcome};
 use crate::db::views::{self, JudgeView};
 use crate::llm::{json_object, LlmClient};
 
@@ -131,14 +132,29 @@ async fn person(pool: &PgPool, task: &JudgeTask, user: Uuid) -> sqlx::Result<Per
     })
 }
 
-/// Judge up to `max_per_tick` queued pairs. A pair without a usable view on
-/// both sides, or already judged at these versions, leaves the queue without a
-/// call; an unusable reply, or a request the provider refuses, drops the pair
-/// (the next candidates request re-queues it) and the tick goes on. Any other
-/// failed call keeps the pair queued, moved to the back of the queue, and ends
-/// the tick with what it has done so far. A pair with a user outside the pool
-/// is dropped: with no call if they are out before it, with no verdict written
-/// if they leave or pause during it. `Err` only for a database error.
+fn warn_other_set(applied: Option<Vec<String>>, own: &[String]) {
+    let applied = applied.map_or_else(|| "none stored".to_string(), |set| format!("{set:?}"));
+    tracing::warn!(
+        %applied,
+        ?own,
+        "the judge's open categories are not the applied set; no pair is judged this sweep"
+    );
+}
+
+/// Judge up to `max_per_tick` queued pairs. The tick ends at the first pair
+/// that finds another set of open categories applied than the task's own: that
+/// pair and the ones behind it stay queued, for a judge on the applied set. The
+/// set is read before each call, and again by `store`, which writes no verdict
+/// when it changed during the call.
+///
+/// A pair without a usable view on both sides, or already judged at these
+/// versions, leaves the queue without a call; an unusable reply, or a request
+/// the provider refuses, drops the pair (the next candidates request re-queues
+/// it) and the tick goes on. Any other failed call keeps the pair queued, moved
+/// to the back of the queue, and ends the tick with what it has done so far. A
+/// pair with a user outside the pool is dropped: with no call if they are out
+/// before it, with no verdict written if they leave or pause during it. `Err`
+/// only for a database error.
 pub async fn run_once(pool: &PgPool, task: &JudgeTask) -> Result<TickReport, JudgeError> {
     let mut report = TickReport::default();
     let system = system_prompt(&task.language);
@@ -146,17 +162,31 @@ pub async fn run_once(pool: &PgPool, task: &JudgeTask) -> Result<TickReport, Jud
         // Versions first: if a view or a memory changes after this, the verdict
         // is stored against the older version and comes out stale.
         let v = verdicts::versions(pool, &[lo, hi], &task.open).await?;
-        let (Some(&lo_version), Some(&hi_version)) = (v.get(&lo), v.get(&hi)) else {
+        let versions = v.get(&lo).copied().zip(v.get(&hi).copied());
+        let fresh = match versions {
+            Some((lo_version, hi_version)) => {
+                verdicts::is_fresh(pool, lo, hi, lo_version, hi_version).await?
+            }
+            None => false,
+        };
+        let a = person(pool, task, lo).await?;
+        let b = person(pool, task, hi).await?;
+        // Before the pair can leave the queue: what was read above, under
+        // another set than the applied one, says nothing about it.
+        let applied = settings::stored_open_categories(pool).await?;
+        if applied.as_ref() != Some(&task.open) {
+            warn_other_set(applied, &task.open);
+            return Ok(report);
+        }
+        if fresh {
+            verdicts::dequeue(pool, lo, hi).await?;
+            continue;
+        }
+        let Some((lo_version, hi_version)) = versions else {
             verdicts::dequeue(pool, lo, hi).await?;
             report.dropped += 1;
             continue;
         };
-        if verdicts::is_fresh(pool, lo, hi, lo_version, hi_version).await? {
-            verdicts::dequeue(pool, lo, hi).await?;
-            continue;
-        }
-        let a = person(pool, task, lo).await?;
-        let b = person(pool, task, hi).await?;
         // A side's last usable view went after `versions` read it.
         if a.views.is_empty() || b.views.is_empty() {
             verdicts::dequeue(pool, lo, hi).await?;
@@ -199,12 +229,16 @@ pub async fn run_once(pool: &PgPool, task: &JudgeTask) -> Result<TickReport, Jud
                     grade,
                     &rationale,
                     task.client.model(),
+                    &task.open,
                 )
                 .await?;
-                if stored {
-                    report.judged += 1;
-                } else {
-                    report.dropped += 1;
+                match stored {
+                    StoreOutcome::Stored => report.judged += 1,
+                    StoreOutcome::NotInPool => report.dropped += 1,
+                    StoreOutcome::OtherSet(applied) => {
+                        warn_other_set(applied, &task.open);
+                        return Ok(report);
+                    }
                 }
             }
             Err(e) => {
@@ -390,8 +424,12 @@ mod tests {
             .collect()
     }
 
-    /// Two pool members with one usable view each, queued as a pair.
+    /// Two pool members with one usable view each, queued as a pair, on a
+    /// database where the set `task` judges under is applied.
     async fn queued_pair(pool: &PgPool, a_says: &str, b_says: &str) -> (Uuid, Uuid) {
+        settings::apply_open_categories(pool, &open())
+            .await
+            .unwrap();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         for (user, says) in [(a, a_says), (b, b_says)] {
             join_pool(pool, user, true).await;
@@ -497,6 +535,9 @@ mod tests {
     #[sqlx::test(migrations = "./migrations")]
     async fn a_pair_without_two_sides_of_usable_views_is_dropped_without_a_call(pool: PgPool) {
         let server = MockServer::start().await;
+        settings::apply_open_categories(&pool, &open())
+            .await
+            .unwrap();
         answer(&server, graded("strong"), 0).await;
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         for user in [a, b] {
@@ -527,6 +568,111 @@ mod tests {
         assert_eq!(r, TickReport::default());
         assert!(queue(&pool).await.is_empty());
         assert_eq!(verdict(&pool, a, b).await, Some((Grade::Promising, true)));
+    }
+
+    /// Run judges on two other sets over the queued pair, one that finds a
+    /// usable view on both sides and one that finds none: no call, an empty
+    /// report, and the pair still queued.
+    async fn assert_judges_nothing(pool: &PgPool, a: Uuid, b: Uuid) {
+        let server = MockServer::start().await;
+        answer(&server, graded("strong"), 0).await;
+        for open in [vec!["love".into(), "kink".into()], vec!["kink".into()]] {
+            let task = JudgeTask {
+                open,
+                ..task(&server)
+            };
+            assert_eq!(run_once(pool, &task).await.unwrap(), TickReport::default());
+            assert_eq!(queue(pool).await, [pair(a, b)], "{:?}", task.open);
+            assert_eq!(verdict(pool, a, b).await, None);
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_judge_whose_set_is_not_the_applied_one_makes_no_call_and_keeps_the_queue(
+        pool: PgPool,
+    ) {
+        let (a, b) = queued_pair(&pool, "s", "s").await;
+        settings::apply_open_categories(&pool, &["love".to_string()])
+            .await
+            .unwrap();
+        assert_judges_nothing(&pool, a, b).await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_judge_makes_no_call_and_keeps_the_queue_before_any_set_is_applied(pool: PgPool) {
+        let (a, b) = queued_pair(&pool, "s", "s").await;
+        sqlx::query("UPDATE pothos.applied_settings SET open_categories = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_judges_nothing(&pool, a, b).await;
+    }
+
+    /// From now on, whatever writes the next verdict also applies another set.
+    async fn change_the_set_when_a_verdict_is_written(pool: &PgPool) {
+        sqlx::raw_sql(
+            "CREATE FUNCTION pothos.change_the_set() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 UPDATE pothos.applied_settings SET open_categories = '{love}'; \
+                 RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER change_the_set AFTER INSERT ON pothos.pair_verdicts \
+             FOR EACH ROW EXECUTE FUNCTION pothos.change_the_set();",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_set_that_changes_during_a_tick_ends_it_and_keeps_the_rest_queued(pool: PgPool) {
+        let server = MockServer::start().await;
+        let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
+        let (c, d) = queued_pair(&pool, "sails", "sails too").await;
+        change_the_set_when_a_verdict_is_written(&pool).await;
+        answer(&server, graded("strong"), 1).await;
+
+        let r = run_once(&pool, &task(&server)).await.unwrap();
+
+        assert_eq!(r, report(1, 0, 10));
+        assert_eq!(verdict(&pool, a, b).await, Some((Grade::Strong, true)));
+        assert_eq!(verdict(&pool, c, d).await, None);
+        assert_eq!(queue(&pool).await, [pair(c, d)]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_set_that_changes_during_a_call_ends_the_tick_and_keeps_every_pair_queued(
+        pool: PgPool,
+    ) {
+        let server = MockServer::start().await;
+        let (a, b) = queued_pair(&pool, "climbs", "climbs too").await;
+        let (c, d) = queued_pair(&pool, "sails", "sails too").await;
+        answer(&server, graded("strong"), 1).await;
+        // Not committed yet: the judge still reads its own set before the
+        // call, and `store` waits for the commit after it.
+        let mut start = pool.begin().await.unwrap();
+        sqlx::query("UPDATE pothos.applied_settings SET open_categories = '{love}'")
+            .execute(&mut *start)
+            .await
+            .unwrap();
+        let commit_once_the_call_is_out = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            start.commit().await.unwrap();
+        };
+
+        let task = task(&server);
+        let (r, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run_once(&pool, &task), commit_once_the_call_is_out)
+        })
+        .await
+        .expect("the judge made its call and came back");
+
+        assert_eq!(r.unwrap(), report(0, 0, 10));
+        assert_eq!(queue(&pool).await, [pair(a, b), pair(c, d)]);
+        for (x, y) in [(a, b), (c, d)] {
+            assert_eq!(verdict(&pool, x, y).await, None);
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]

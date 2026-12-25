@@ -63,6 +63,16 @@ impl ConceptError {
             Self::Db(_) => false,
         }
     }
+
+    /// Why a view sent alone is held, for the log: nothing of the view or of
+    /// the reply's text.
+    fn reason(&self) -> String {
+        match self {
+            Self::Unreadable(_) => "the reply could not be read".into(),
+            Self::Llm(LlmError::NoContent) => "no content".into(),
+            e => e.to_string(),
+        }
+    }
 }
 
 pub fn system_prompt(label_language: &str) -> String {
@@ -229,7 +239,8 @@ async fn file(
 /// refused, or whose own reply cannot be read, is recorded with no topic, but
 /// only when another view of the batch was answered: a model that answers none
 /// of them is failing every request, not these views, so nothing is recorded
-/// and `batch_error` ends the tick. With no view left to send, the tick goes on.
+/// and `batch_error` ends the tick. Each view recorded this way is logged by
+/// id. With no view left to send, the tick goes on.
 async fn file_one_by_one(
     pool: &PgPool,
     task: &ConceptTask,
@@ -247,19 +258,26 @@ async fn file_one_by_one(
         }
         match file(pool, task, system, &one, report).await {
             Ok(()) => answered = true,
-            Err(e) if e.unanswered() => held.push(Decision {
-                view_id: view.view_id,
-                concepts: vec![],
-            }),
+            Err(e) if e.unanswered() => held.push((view.view_id, e.reason())),
             Err(e) => return Err(e),
         }
     }
     if !answered && !held.is_empty() {
         return Err(batch_error);
     }
-    let recorded = store::record(pool, task.client.model(), &held).await?;
-    report.refused += recorded.written;
-    report.skipped += held.len() - recorded.written;
+    for (view_id, reason) in held {
+        let no_topic = Decision {
+            view_id,
+            concepts: vec![],
+        };
+        let recorded = store::record(pool, task.client.model(), &[no_topic]).await?;
+        if recorded.written == 0 {
+            report.skipped += 1;
+            continue;
+        }
+        tracing::warn!(view = %view_id, reason, "a view got no usable answer on its own and is recorded as taking no part");
+        report.refused += 1;
+    }
     Ok(())
 }
 
